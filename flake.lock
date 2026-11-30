@@ -1,0 +1,49 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795370043,
+        "narHash": "sha256-s/0jq8usZtLVOolYBwmyUmd3JsfAu7w3FU+a0dgMqSY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0dc498bfe49baeb18b0f9891e800b53bb2603193",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "textfile-metrics": "textfile-metrics"
+      }
+    },
+    "textfile-metrics": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795307277,
+        "narHash": "sha256-sJMAkvECf0TB0hDi1OjQ/aIv7Pwn15G2sfUOU2TfzNA=",
+        "owner": "tioan",
+        "repo": "nixos-textfile-metrics",
+        "rev": "e156ba77f4f18a6f4fc1203a09d0ed70b4dc8399",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tioan",
+        "ref": "v0.1.0",
+        "repo": "nixos-textfile-metrics",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
