@@ -11,7 +11,10 @@
 #   - a host that fails to build, a failing check or a failing upload holds
 #     the lock back and leaves the checkout clean;
 #   - an upstream that moved during the run is rebased onto when it is
-#     signed, and refused when it is not.
+#     signed, and refused when it is not;
+#   - a lock commit that could not be pushed (upstream refused, origin
+#     unreachable) is reset, so this host's own pull and the next run go
+#     through once upstream moved on.
 { pkgs, textfileMetrics }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -57,9 +60,14 @@ let
   # With /run/race it first pushes a commit to the origin, as a workstation
   # would in the middle of the run - signed by alice, or with
   # /run/race-unsigned unsigned. Outside the unit's git environment, which
-  # would sign as the builder.
+  # would sign as the builder. With /run/origin-gone it moves the origin away,
+  # so that push and fetch fail; the test script puts it back.
   upload = pkgs.writeShellScript "upload" ''
     printf '%s\n' "$@" > /run/uploaded
+    if [ -e /run/origin-gone ]; then
+      rm /run/origin-gone
+      mv /srv/origin.git /srv/origin.gone
+    fi
     if [ -e /run/upload-fail ]; then
       rm /run/upload-fail
       exit 1
@@ -188,6 +196,18 @@ pkgs.testers.runNixOSTest {
         machine.fail("systemctl start git-deploy-prebuild.service")
         machine.succeed(f"git -C {flake} diff --quiet")
 
+    def head():
+        return machine.succeed(f"git -C {flake} rev-parse HEAD").strip()
+
+    def reset_to(before):
+        """The checkout is back on before, clean, without the unpushed mark."""
+        assert head() == before, "lock commit left in the checkout"
+        machine.succeed(
+            f"test -z \"$(git -C {flake} status --porcelain)\"",
+            "test ! -e /var/lib/git-deploy-prebuild/unpushed",
+            "journalctl -u git-deploy-prebuild.service | grep -q 'flake.lock not pushed - resetting'",
+        )
+
     def lock_only_on(parent):
         """origin's main is a lock-only commit on parent that the hosts accept."""
         tip = origin()
@@ -251,12 +271,37 @@ pkgs.testers.runNixOSTest {
         lock_only_on(race)
         machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'pushed after rebasing onto upstream'")
 
-    with subtest("an unsigned upstream that moved during the run is refused"):
+    with subtest("an unsigned upstream that moved during the run is refused, the checkout reset"):
         move_dep()
+        before = head()
         machine.succeed("touch /run/race /run/race-unsigned")
         prebuild_fails()
         unsigned = origin()
         machine.succeed(f"test \"$(git -C /srv/origin.git log -1 --format=%s {unsigned})\" = race")
         machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'could not push flake.lock'")
+        reset_to(before)
+
+    with subtest("after a refused push, this host's own pull follows a moved upstream"):
+        # The unsigned commit taken back, as its author would; then a signed one.
+        machine.succeed(
+            f"git -C /srv/origin.git update-ref refs/heads/main {before}",
+            f"git -C /root/work reset -q --hard {before}",
+            "rm /run/race-unsigned",
+        )
+        moved = commit("alice", "echo moved >> README")
+        machine.succeed(f"auto-upgrade-git-pull {flake}")
+        assert head() == moved, "the pull did not fast-forward"
+
+    with subtest("an unreachable origin: the checkout is reset, the next run pushes onto a moved upstream"):
+        move_dep()
+        before = head()
+        machine.succeed("touch /run/origin-gone")
+        prebuild_fails()
+        reset_to(before)
+        machine.succeed("mv /srv/origin.gone /srv/origin.git")
+        moved = commit("alice", "echo moved again >> README")
+        prebuild_ok()
+        lock_only_on(moved)
+        machine.fail("journalctl -u git-deploy-prebuild.service | grep -q 'no rebase in progress'")
   '';
 }

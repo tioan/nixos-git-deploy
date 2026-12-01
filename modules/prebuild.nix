@@ -106,7 +106,9 @@ let
     started=$(date +%s)
     cd ${flakeDir}
 
-    git checkout -- flake.lock
+    # Puts flake.lock back, and the checkout too if a run before this one
+    # ended without its stop hook (a reboot between lock commit and push).
+    ${resetCheckout}
     # Build and sign only on top of a verified upstream: the lock commit
     # below is signed with a key the hosts accept, and must never end up on
     # a commit they would refuse on its own.
@@ -187,18 +189,24 @@ let
     # too) - and the rebase goes only onto an upstream that passed the
     # check, never a plain `git pull --rebase`.
     if ! git diff --quiet -- flake.lock; then
+      # Until the push went through, the stop hook (resetCheckout) takes a
+      # failed or killed run back to the verified HEAD it built on: a lock
+      # commit left ahead of upstream would make every later fast-forward
+      # pull here fail - the next prebuild's and this host's own upgrade -
+      # once upstream moves.
+      echo "$builtHead" > ${unpushed}
       git add flake.lock
       git commit -m "flake.lock: nightly update, prebuilt on ${config.networking.hostName} ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
-      if ! git push; then
-        if git fetch --quiet && up=$(git rev-parse '@{upstream}') && ${pullCmd} --verify "$up" \
-          && git rebase -X theirs "$up" && git push; then
-          echo "git-deploy-prebuild: pushed after rebasing onto upstream"
-        else
-          git rebase --abort || true
-          echo "git-deploy-prebuild: could not push flake.lock" >&2
-          exit 1
-        fi
+      if git push; then
+        :
+      elif git fetch --quiet && up=$(git rev-parse '@{upstream}') && ${pullCmd} --verify "$up" \
+        && git rebase -X theirs "$up" && git push; then
+        echo "git-deploy-prebuild: pushed after rebasing onto upstream"
+      else
+        echo "git-deploy-prebuild: could not push flake.lock" >&2
+        exit 1
       fi
+      rm ${unpushed}
     fi
 
     ${prebuildMetrics} "$started"
@@ -209,10 +217,36 @@ let
   '';
 
   # Like the nightly upgrade: a failed run must not leave flake.lock
-  # modified, or the next pull in the checkout refuses.
-  resetLock = pkgs.writeShellScript "git-deploy-prebuild-reset-lock" ''
+  # modified, nor a lock commit it could not push (marked by `unpushed`,
+  # holding the verified HEAD the run built on), or the next pull in the
+  # checkout refuses. A rebase still in progress (the run was killed in it)
+  # is aborted first. `reset --keep`, not `--hard`: it refuses rather than
+  # discard someone's uncommitted edits in the checkout. Runs as the stop
+  # hook and at the start of every run; a reset that fails keeps the mark,
+  # and fails the next run before it builds on that checkout.
+  unpushed = "${stateDir}/unpushed";
+  resetCheckout = pkgs.writeShellScript "git-deploy-prebuild-reset" ''
     [ "$SERVICE_RESULT" = success ] && exit 0
-    cd ${flakeDir} && ${pkgs.git}/bin/git checkout -- flake.lock || true
+    cd ${flakeDir} || exit 1
+    git=${pkgs.git}/bin/git
+    for d in rebase-merge rebase-apply; do
+      if [ -d "$($git rev-parse --git-path $d)" ]; then
+        $git rebase --abort
+        break
+      fi
+    done
+    if [ -e ${unpushed} ]; then
+      base=$(${pkgs.coreutils}/bin/cat ${unpushed})
+      if [ "$($git rev-parse HEAD)" != "$base" ]; then
+        echo "git-deploy-prebuild: flake.lock not pushed - resetting ${flakeDir} to $base"
+        $git reset --quiet --keep "$base" || {
+          echo "git-deploy-prebuild: could not reset ${flakeDir} to $base" >&2
+          exit 1
+        }
+      fi
+      ${pkgs.coreutils}/bin/rm ${unpushed}
+    fi
+    $git checkout -- flake.lock
   '';
 in
 {
@@ -392,7 +426,7 @@ in
       };
       serviceConfig = {
         Type = "oneshot";
-        ExecStopPost = "${resetLock}";
+        ExecStopPost = "${resetCheckout}";
         ExecStart = prebuild;
         TimeoutStartSec = cfg.timeout;
         TimeoutStopSec = "10min";

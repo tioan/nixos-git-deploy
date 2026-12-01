@@ -32,7 +32,7 @@ Tested with nixpkgs 26.05 on x86_64-linux (hosts) and aarch64-darwin (workstatio
 ```nix
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.2.0";
+  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.2.1";
   inputs.git-deploy.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
@@ -166,7 +166,7 @@ Also: a failed run puts `flake.lock` back, and so does the start of the next run
 | `gitAuthorEmail` | `autoUpgrade.gitAuthorEmail` | Author and committer email. |
 | `stateDir` | (read-only) | `/var/lib/git-deploy-prebuild`; `systems/` holds the last built toplevels as GC roots. |
 
-A run pulls (verified), updates, builds every host, runs the gate and the upload, and commits and pushes only if all of that passed – one host that does not build holds the lock back for all of them. A push that is rejected because the upstream moved is retried after a rebase onto it, but only when the new upstream passes the same signature check. A failed run puts `flake.lock` back. This host's own `nixos-upgrade` and `nix-gc` are ordered after the run. Metrics: `<prefix>git_deploy_prebuild_last_success_timestamp_seconds` and `_duration_seconds` after every successful run, `<prefix>flake_check_failed_checks{part="gate"|"vm"}`, `_last_run_timestamp_seconds` and `_duration_seconds` after every check run, passed or failed.
+A run pulls (verified), updates, builds every host, runs the gate and the upload, and commits and pushes only if all of that passed – one host that does not build holds the lock back for all of them. A push that is rejected because the upstream moved is retried after a rebase onto it, but only when the new upstream passes the same signature check. A failed run puts `flake.lock` back, and a lock commit it could not push is reset to the verified commit the run built on (also when the run was killed, or at the start of the next run after a reboot), so later fast-forward pulls in the checkout keep working. This host's own `nixos-upgrade` and `nix-gc` are ordered after the run. Metrics: `<prefix>git_deploy_prebuild_last_success_timestamp_seconds` and `_duration_seconds` after every successful run, `<prefix>flake_check_failed_checks{part="gate"|"vm"}`, `_last_run_timestamp_seconds` and `_duration_seconds` after every check run, passed or failed.
 
 ```yaml
 - alert: GitDeployPrebuildStale
@@ -211,7 +211,7 @@ The rollback waits for an activation that is still running instead of switching 
 `nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also three NixOS VM tests:
 
 - `auto-upgrade`: a local origin signed with nixpkgs' snakeoil keys; unsigned and unknown tips are refused before the rebuild, signed and lock-only commits are pulled, a leftover or broken `flake.lock` is put back, a hold skips the run, a merged hold is lifted.
-- `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not.
+- `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not; a lock commit that could not be pushed (upstream refused, origin unreachable) is reset, so this host's own pull and the next run go through once upstream moved on.
 - `try-confirm`: unconfirmed tries roll back, confirmed ones stay; the user-manager case; reboot mode on systemd-boot and GRUB, including the refusals; the watchdog firing on a cut-off host and staying quiet on a short outage.
 
 ## Credits
