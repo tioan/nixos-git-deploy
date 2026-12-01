@@ -1,0 +1,262 @@
+# The nightly prebuild (modules/prebuild.nix) in a throwaway VM: a local
+# origin signed with nixpkgs' snakeoil keys (alice trusted, the builder
+# lock-only, as the hosts would have them), and a small flake without
+# nixpkgs whose two "hosts" and checks are plain /bin/sh derivations, with
+# one input in a local repo that the run updates. Checks that
+#   - a moved input is built for every host, checked, uploaded and pushed as
+#     a signed lock-only commit that the hosts' verified pull accepts; the
+#     checks named by vmTestsAttr run after the push; metrics are written;
+#   - a night with nothing new pushes nothing and still succeeds, and drops
+#     the link of a host no longer built;
+#   - a host that fails to build, a failing check or a failing upload holds
+#     the lock back and leaves the checkout clean;
+#   - an upstream that moved during the run is rebased onto when it is
+#     signed, and refused when it is not.
+{ pkgs, textfileMetrics }:
+let
+  keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+  inherit (pkgs.stdenv.hostPlatform) system;
+  flakeDir = "/var/lib/flake";
+  textfiles = "/var/lib/prometheus-node-exporter-text-files";
+
+  # The flake under test. A file broken-<name> in it makes that host or
+  # check fail.
+  flake = pkgs.writeText "flake.nix" ''
+    {
+      inputs.dep = {
+        url = "git+file:///srv/dep";
+        flake = false;
+      };
+      outputs =
+        { self, dep }:
+        let
+          sh = name: cmd: derivation {
+            inherit name;
+            system = "${system}";
+            builder = "/bin/sh";
+            args = [ "-c" cmd ];
+          };
+          run = name: if builtins.pathExists (./. + "/broken-''${name}") then "exit 1" else "echo ''${dep.rev} > $out";
+          host = name: { config.system.build.toplevel = sh name (run name); };
+        in
+        {
+          nixosConfigurations = {
+            a = host "a";
+            b = host "b";
+          };
+          checks."${system}" = {
+            gate = sh "gate" (run "gate");
+            slow = sh "slow" (run "slow");
+          };
+          lib.vmTestsAfterPush = [ "slow" ];
+        };
+    }
+  '';
+
+  # The upload: records its arguments. With /run/upload-fail it fails once.
+  # With /run/race it first pushes a commit to the origin, as a workstation
+  # would in the middle of the run - signed by alice, or with
+  # /run/race-unsigned unsigned. Outside the unit's git environment, which
+  # would sign as the builder.
+  upload = pkgs.writeShellScript "upload" ''
+    printf '%s\n' "$@" > /run/uploaded
+    if [ -e /run/upload-fail ]; then
+      rm /run/upload-fail
+      exit 1
+    fi
+    if [ -e /run/race ]; then
+      rm /run/race
+      env -i PATH="$PATH" HOME=/root ${pkgs.bash}/bin/bash -euc '
+        cd /root/work
+        git pull -q --ff-only origin main
+        echo race >> README
+        git add README
+        if [ -e /run/race-unsigned ]; then
+          git commit -q -m race
+        else
+          git -c user.signingkey=/root/alice commit -q -S -m race
+        fi
+        git push -q origin HEAD:main
+      '
+    fi
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "prebuild";
+
+  nodes.machine =
+    { lib, pkgs, ... }:
+    {
+      imports = [
+        textfileMetrics
+        ../modules/default.nix
+      ];
+
+      virtualisation.memorySize = 2048;
+      nix.settings = {
+        experimental-features = [
+          "nix-command"
+          "flakes"
+        ];
+        flake-registry = "";
+      };
+
+      services.textfileMetrics = {
+        enable = true;
+        metricPrefix = "test_";
+      };
+
+      services.gitDeploy.autoUpgrade = {
+        enable = true;
+        flakeDir = /var/lib/flake;
+        flakeAttr = "machine";
+        updateInputs = [ ];
+        pull = true;
+        allowReboot = false;
+        verifySignatures = {
+          enable = true;
+          trustedSigners.alice = keys.snakeOilEd25519PublicKey;
+          lockOnlySigners.builder = keys.snakeOilPublicKey;
+        };
+      };
+      systemd.timers.nixos-upgrade.wantedBy = lib.mkForce [ ];
+
+      services.gitDeploy.prebuild = {
+        enable = true;
+        updateInputs = [ "dep" ];
+        signingKeyFile = "/root/builder";
+        uploadCommand = "${upload}";
+        flakeCheck = {
+          enable = true;
+          vmTestsAttr = "lib.vmTestsAfterPush";
+        };
+      };
+      # Only started by the test script.
+      systemd.timers.git-deploy-prebuild.wantedBy = lib.mkForce [ ];
+
+      environment.systemPackages = [ pkgs.openssh ];
+      # For the test script's commits, in /etc/gitconfig.
+      programs.git = {
+        enable = true;
+        config = {
+          user.name = "test";
+          user.email = "test@example.org";
+          init.defaultBranch = "main";
+          gpg.format = "ssh";
+        };
+      };
+    };
+
+  testScript = ''
+    flake = "${flakeDir}"
+    textfiles = "${textfiles}"
+
+    machine.wait_for_unit("multi-user.target")
+    machine.succeed(
+        "install -m 0600 ${keys.snakeOilEd25519PrivateKey} /root/alice",
+        "install -m 0600 ${keys.snakeOilPrivateKey} /root/builder",
+        # ssh-keygen -Y sign needs the public half next to a PEM key.
+        "echo '${keys.snakeOilEd25519PublicKey}' > /root/alice.pub",
+        "echo '${keys.snakeOilPublicKey}' > /root/builder.pub",
+        "git init -q /srv/dep",
+        "git init -q --bare /srv/origin.git",
+        "git clone -q /srv/origin.git /root/work",
+    )
+
+    def move_dep():
+        machine.succeed("echo $RANDOM >> /srv/dep/data && git -C /srv/dep add data && git -C /srv/dep commit -q -m dep")
+
+    def commit(key, *cmds):
+        """Run cmds in the work clone, commit everything (signed with key, or unsigned), push."""
+        sign = "" if key is None else f"-c user.signingkey=/root/{key} "
+        machine.succeed(
+            "git -C /root/work pull -q --ff-only origin main || true",
+            *[f"cd /root/work && {c}" for c in cmds],
+            "git -C /root/work add -A",
+            f"git -C /root/work {sign}commit -q {'-S ' if key else '''}-m change",
+            "git -C /root/work push -q origin HEAD:main",
+        )
+        return origin()
+
+    def origin():
+        return machine.succeed("git -C /srv/origin.git rev-parse main").strip()
+
+    def prebuild_ok():
+        machine.succeed("systemctl start git-deploy-prebuild.service")
+
+    def prebuild_fails():
+        machine.fail("systemctl start git-deploy-prebuild.service")
+        machine.succeed(f"git -C {flake} diff --quiet")
+
+    def lock_only_on(parent):
+        """origin's main is a lock-only commit on parent that the hosts accept."""
+        tip = origin()
+        machine.succeed(
+            f"test \"$(git -C /srv/origin.git rev-parse {tip}^)\" = {parent}",
+            f"test \"$(git -C /srv/origin.git diff --name-only {tip}^ {tip})\" = flake.lock",
+            f"cd {flake} && git fetch -q && auto-upgrade-git-pull --verify {tip}",
+        )
+        return tip
+
+    move_dep()
+    # Untracked files are invisible to a git flake: add before locking.
+    first = commit("alice", "cp ${flake} flake.nix", "echo test > README", "git add -A", "nix flake lock")
+    machine.succeed(f"git clone -q /srv/origin.git {flake}")
+
+    with subtest("a moved input is built, checked, uploaded and pushed as a lock-only commit"):
+        move_dep()
+        prebuild_ok()
+        lock = lock_only_on(first)
+        machine.succeed("grep -c /var/lib/git-deploy-prebuild/systems/ /run/uploaded | grep -qx 2")
+        machine.succeed("test -L /var/lib/git-deploy-prebuild/systems/a -a -L /var/lib/git-deploy-prebuild/systems/b")
+        machine.succeed(f"grep -q '^test_git_deploy_prebuild_last_success_timestamp_seconds [0-9]' {textfiles}/git-deploy-prebuild.prom")
+        machine.succeed(f"grep -q '^test_flake_check_failed_checks{{part=\"gate\"}} 0$' {textfiles}/flake-check-gate.prom")
+        machine.wait_until_succeeds(
+            f"grep -q '^test_flake_check_failed_checks{{part=\"vm\"}} 0$' {textfiles}/flake-check-vm.prom", timeout=120)
+        machine.succeed("journalctl -u git-deploy-flake-check-vm.service | grep -q 'git-deploy-flake-check-vm: slow'")
+
+    with subtest("a night with nothing new pushes nothing, a stale host link goes"):
+        machine.succeed("ln -s /var/empty /var/lib/git-deploy-prebuild/systems/gone")
+        prebuild_ok()
+        assert origin() == lock, "pushed without a change"
+        machine.succeed("test ! -L /var/lib/git-deploy-prebuild/systems/gone")
+        machine.fail("grep -q systems/gone /run/uploaded")
+
+    with subtest("a host that fails to build holds the lock back"):
+        broken = commit("alice", "touch broken-b")
+        move_dep()
+        prebuild_fails()
+        assert origin() == broken, "pushed a lock a host failed to build"
+        machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'failed to build: b'")
+
+    with subtest("a failing check holds the lock back"):
+        broken = commit("alice", "git rm -q broken-b", "touch broken-gate")
+        prebuild_fails()
+        assert origin() == broken, "pushed a lock a check failed on"
+        machine.succeed(f"grep -q '^test_flake_check_failed_checks{{part=\"gate\"}} 1$' {textfiles}/flake-check-gate.prom")
+        fixed = commit("alice", "git rm -q broken-gate")
+
+    with subtest("a failing upload holds the lock back"):
+        move_dep()
+        machine.succeed("touch /run/upload-fail")
+        prebuild_fails()
+        assert origin() == fixed, "pushed a lock whose upload failed"
+
+    with subtest("a signed upstream that moved during the run is rebased onto"):
+        move_dep()
+        machine.succeed("touch /run/race")
+        prebuild_ok()
+        race = machine.succeed("git -C /srv/origin.git rev-parse main^").strip()
+        assert race != fixed, "no race commit"
+        lock_only_on(race)
+        machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'pushed after rebasing onto upstream'")
+
+    with subtest("an unsigned upstream that moved during the run is refused"):
+        move_dep()
+        machine.succeed("touch /run/race /run/race-unsigned")
+        prebuild_fails()
+        unsigned = origin()
+        machine.succeed(f"test \"$(git -C /srv/origin.git log -1 --format=%s {unsigned})\" = race")
+        machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'could not push flake.lock'")
+  '';
+}

@@ -1,5 +1,5 @@
 {
-  description = "Pull-based NixOS deploys from a git checkout: signature-checked nightly upgrades, deploy holds, and tries with automatic rollback unless confirmed";
+  description = "Pull-based NixOS deploys from a git checkout: signature-checked nightly upgrades, a nightly flake.lock prebuild, deploy holds, and tries with automatic rollback unless confirmed";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   inputs.textfile-metrics.url = "github:tioan/nixos-textfile-metrics/v0.1.0";
@@ -28,6 +28,7 @@
         default = withMetrics ./modules/default.nix;
         auto-upgrade = withMetrics ./modules/auto-upgrade.nix;
         hold = withMetrics ./modules/hold.nix;
+        prebuild = withMetrics ./modules/prebuild.nix;
         try-confirm-watchdog = ./modules/try-confirm-watchdog.nix;
       };
 
@@ -62,9 +63,14 @@
               auto-upgrade-git-pull = import ./tests/auto-upgrade-git-pull.nix { inherit pkgs; };
               nixos-hold = import ./tests/nixos-hold.nix { inherit pkgs; };
               nixos-git-deploy = pkgs.callPackage ./cli/package.nix { };
-              # NixOS VM tests: the nightly upgrade with holds, and the host
-              # side of try-confirm with both ways back and the watchdog.
+              # NixOS VM tests: the nightly upgrade with holds, the nightly
+              # prebuild that owns flake.lock, and the host side of
+              # try-confirm with both ways back and the watchdog.
               auto-upgrade = import ./tests/auto-upgrade.nix {
+                inherit pkgs;
+                textfileMetrics = textfile-metrics.nixosModules.default;
+              };
+              prebuild = import ./tests/prebuild.nix {
                 inherit pkgs;
                 textfileMetrics = textfile-metrics.nixosModules.default;
               };

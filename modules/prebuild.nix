@@ -1,0 +1,452 @@
+# services.gitDeploy.prebuild: the producer side of the verified pull. One
+# host owns flake.lock: every night it pulls the checkout (verified, like
+# the nightly upgrade), updates the listed inputs, builds every host of the
+# flake, optionally runs `nix flake check` as a gate, hands the built
+# systems to an upload command (a binary cache), and only then commits the
+# lock - signed with a key that the other hosts accept for lock-only
+# commits (verifySignatures.lockOnlySigners) - and pushes it. The other
+# hosts pull that lock in their own nightly upgrade and substitute what was
+# built here instead of building it themselves.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.services.gitDeploy.prebuild;
+  upgrade = config.services.gitDeploy.autoUpgrade;
+  fc = cfg.flakeCheck;
+  vmUnit = fc.enable && fc.vmTestsAttr != null;
+
+  # The same verifying pull as the hosts' nightly upgrade.
+  pullCmd = lib.getExe upgrade.verifySignatures.package;
+
+  inherit (pkgs.stdenv.hostPlatform) system;
+  flakeDir = toString cfg.flakeDir;
+  inherit (cfg) stateDir;
+  textfileDir = config.services.textfileMetrics.directory;
+  prefix = config.services.textfileMetrics.metricPrefix;
+  writeProm = lib.getExe config.services.textfileMetrics.writeProm;
+
+  # The names of the checks that run after the push instead of before it,
+  # as a JSON list, evaluated from the given flake reference.
+  vmTestsJson =
+    flake:
+    if fc.vmTestsAttr == null then "'[]'" else ''"$(nix eval --json "${flake}#${fc.vmTestsAttr}")"'';
+
+  # flake-check-metrics <part> <started> <failed>: one run of the flake
+  # check (part "gate": before the push, "vm": after it) into the textfile
+  # collector's root directory - both units are root jobs, like
+  # nixos-upgrade. Written after every run, passed or failed, so an alert
+  # can tell failed checks from checks that stopped running.
+  flakeCheckMetrics = pkgs.writeShellScript "flake-check-metrics" ''
+    set -eu
+    part=$1 started=$2 failed=$3
+    now=$(${pkgs.coreutils}/bin/date +%s)
+    ${writeProm} ${textfileDir}/flake-check-$part.prom ${pkgs.coreutils}/bin/printf '%s\n' \
+      "# HELP ${prefix}flake_check_last_run_timestamp_seconds Unix time the nightly flake check (part: gate before the lock push, vm after it) last finished." \
+      "# TYPE ${prefix}flake_check_last_run_timestamp_seconds gauge" \
+      "${prefix}flake_check_last_run_timestamp_seconds{part=\"$part\"} $now" \
+      "# HELP ${prefix}flake_check_failed_checks Checks that failed in the last nightly flake check run." \
+      "# TYPE ${prefix}flake_check_failed_checks gauge" \
+      "${prefix}flake_check_failed_checks{part=\"$part\"} $failed" \
+      "# HELP ${prefix}flake_check_duration_seconds Duration of the last nightly flake check run." \
+      "# TYPE ${prefix}flake_check_duration_seconds gauge" \
+      "${prefix}flake_check_duration_seconds{part=\"$part\"} $((now - started))"
+  '';
+
+  # Only after a run that got through to the end (built, checked, uploaded,
+  # lock pushed or nothing to push). The unit's failed state is no record:
+  # the next switch clears it.
+  prebuildMetrics = pkgs.writeShellScript "git-deploy-prebuild-metrics" ''
+    set -eu
+    started=$1
+    now=$(${pkgs.coreutils}/bin/date +%s)
+    ${writeProm} ${textfileDir}/git-deploy-prebuild.prom ${pkgs.coreutils}/bin/printf '%s\n' \
+      "# HELP ${prefix}git_deploy_prebuild_last_success_timestamp_seconds Unix time of the last successful nightly prebuild (lock updated, hosts built, uploaded, pushed)." \
+      "# TYPE ${prefix}git_deploy_prebuild_last_success_timestamp_seconds gauge" \
+      "${prefix}git_deploy_prebuild_last_success_timestamp_seconds $now" \
+      "# HELP ${prefix}git_deploy_prebuild_duration_seconds Duration of the last successful nightly prebuild." \
+      "# TYPE ${prefix}git_deploy_prebuild_duration_seconds gauge" \
+      "${prefix}git_deploy_prebuild_duration_seconds $((now - started))"
+  '';
+
+  # The checks that run after the lock push (vmTestsAttr): tests too slow or
+  # too flaky to hold back every host's updates on - so a failure here only
+  # reports, the next night tries again. With an empty list it runs nothing
+  # and reports 0, so alerts on part "vm" stay valid. From the commit the
+  # prebuild just pushed, by rev, so a pull into the checkout meanwhile
+  # changes nothing under it.
+  vmCheck = pkgs.writeShellScript "git-deploy-flake-check-vm" ''
+    set -euo pipefail
+    started=$(date +%s)
+    flake="git+file://${flakeDir}?rev=$(git -C ${flakeDir} rev-parse HEAD)"
+    failed=""
+    for t in $(jq -r '.[]' <<<${vmTestsJson "$flake"}); do
+      echo "git-deploy-flake-check-vm: $t"
+      nix build --no-link -L "$flake#checks.${system}.$t" || failed="$failed $t"
+    done
+    ${flakeCheckMetrics} vm "$started" "$(wc -w <<<"$failed")"
+    if [ -n "$failed" ]; then
+      echo "git-deploy-flake-check-vm: failed:$failed" >&2
+      exit 1
+    fi
+  '';
+
+  hostsCmd =
+    if cfg.hosts == null then
+      "nix eval --json .#nixosConfigurations --apply builtins.attrNames | jq -r '.[]'"
+    else
+      "printf '%s\\n' ${lib.escapeShellArgs cfg.hosts}";
+
+  prebuild = pkgs.writeShellScript "git-deploy-prebuild" ''
+    set -euo pipefail
+    started=$(date +%s)
+    cd ${flakeDir}
+
+    git checkout -- flake.lock
+    # Build and sign only on top of a verified upstream: the lock commit
+    # below is signed with a key the hosts accept, and must never end up on
+    # a commit they would refuse on its own.
+    ${pullCmd} .
+    nix flake update ${lib.escapeShellArgs cfg.updateInputs}
+    # What this run builds, checks and may push. Anything else pulling into
+    # ${flakeDir} meanwhile would leave nothing to commit, or a lock on top
+    # of a commit nothing here built - both are caught before the push below.
+    builtHead=$(git rev-parse HEAD)
+    builtLock=$(sha256sum <flake.lock)
+
+    # The out-links double as GC roots: a nightly GC must not collect
+    # tonight's builds before the hosts have fetched them.
+    hosts=$(${hostsCmd})
+    mkdir -p ${stateDir}/systems
+    failed=""
+    for h in $hosts; do
+      echo "git-deploy-prebuild: building $h"
+      nix build -L --out-link ${stateDir}/systems/$h \
+        ".#nixosConfigurations.$h.config.system.build.toplevel" || failed="$failed $h"
+    done
+    # One host that does not build holds the lock back for all of them: they
+    # would only try to build the same failure themselves, from source.
+    if [ -n "$failed" ]; then
+      echo "git-deploy-prebuild: failed to build:$failed - flake.lock not pushed" >&2
+      exit 1
+    fi
+    # The link of a host no longer built (gone from the flake, or left out
+    # of `hosts`) would be uploaded every night and stay a GC root for good.
+    built=" $(tr '\n' ' ' <<<"$hosts") "
+    for l in ${stateDir}/systems/*; do
+      case "$built" in
+        *" ''${l##*/} "*) ;;
+        *) rm -f "$l" ;;
+      esac
+    done
+    ${lib.optionalString fc.enable ''
+
+      # Every check of the flake on the new lock, except the ones that run
+      # after the push (vmTestsAttr): a failure means the new lock breaks
+      # something, and it holds the lock back like a host build. First every
+      # output evaluated (`nix flake check` without building; a failure
+      # there counts as the one check "flake-outputs"), then the checks
+      # built in one go; only when that fails one by one, for the names -
+      # which also gives a VM test that failed on timing a second run, alone.
+      checkStarted=$(date +%s)
+      checkFailed=""
+      nix flake check --no-build || checkFailed=" flake-outputs"
+      gate=$(nix eval --json .#checks.${system} --apply builtins.attrNames \
+        | jq -r --argjson vm ${vmTestsJson "."} '.[] | select(. as $n | $vm | index($n) | not)')
+      if [ -n "$gate" ] && ! nix build --no-link -L --keep-going $(printf '.#checks.${system}.%s ' $gate); then
+        for c in $gate; do
+          nix build --no-link ".#checks.${system}.$c" || checkFailed="$checkFailed $c"
+        done
+      fi
+      ${flakeCheckMetrics} gate "$checkStarted" "$(wc -w <<<"$checkFailed")"
+      if [ -n "$checkFailed" ]; then
+        echo "git-deploy-prebuild: checks failed:$checkFailed - flake.lock not pushed" >&2
+        exit 1
+      fi
+    ''}
+    ${lib.optionalString (cfg.uploadCommand != null) ''
+
+      # Before the push: a host that pulls the new lock finds the cache
+      # already filled.
+      ${cfg.uploadCommand} ${stateDir}/systems/*
+    ''}
+
+    # A pull or reset in ${flakeDir} during the run would otherwise end it
+    # as a success with nothing pushed. Fail instead, so the unit and its
+    # metric say so; the upload above still serves the hosts' builds.
+    if [ "$(git rev-parse HEAD)" != "$builtHead" ] || [ "$(sha256sum <flake.lock)" != "$builtLock" ]; then
+      echo "git-deploy-prebuild: ${flakeDir} changed during the run (HEAD or flake.lock) - flake.lock not pushed" >&2
+      exit 1
+    fi
+
+    # Signed (commit.gpgsign in the unit's environment; the rebase re-signs
+    # too) - and the rebase goes only onto an upstream that passed the
+    # check, never a plain `git pull --rebase`.
+    if ! git diff --quiet -- flake.lock; then
+      git add flake.lock
+      git commit -m "flake.lock: nightly update, prebuilt on ${config.networking.hostName} ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+      if ! git push; then
+        if git fetch --quiet && up=$(git rev-parse '@{upstream}') && ${pullCmd} --verify "$up" \
+          && git rebase -X theirs "$up" && git push; then
+          echo "git-deploy-prebuild: pushed after rebasing onto upstream"
+        else
+          git rebase --abort || true
+          echo "git-deploy-prebuild: could not push flake.lock" >&2
+          exit 1
+        fi
+      fi
+    fi
+
+    ${prebuildMetrics} "$started"
+    ${lib.optionalString vmUnit ''
+      # Queued behind this unit (After=), so it starts once this one exits.
+      systemctl start --no-block git-deploy-flake-check-vm.service
+    ''}
+  '';
+
+  # Like the nightly upgrade: a failed run must not leave flake.lock
+  # modified, or the next pull in the checkout refuses.
+  resetLock = pkgs.writeShellScript "git-deploy-prebuild-reset-lock" ''
+    [ "$SERVICE_RESULT" = success ] && exit 0
+    cd ${flakeDir} && ${pkgs.git}/bin/git checkout -- flake.lock || true
+  '';
+in
+{
+  options.services.gitDeploy.prebuild = {
+    enable = lib.mkEnableOption ''
+      the nightly flake.lock owner: verified pull, update of `updateInputs`,
+      build of every host, optional flake check and upload, then a signed
+      lock commit and push. Needs services.gitDeploy.autoUpgrade.verifySignatures,
+      whose pull it uses'';
+
+    flakeDir = lib.mkOption {
+      type = lib.types.path;
+      default = upgrade.flakeDir;
+      defaultText = lib.literalExpression "config.services.gitDeploy.autoUpgrade.flakeDir";
+      description = "The git checkout of the flake whose lock this host owns.";
+    };
+
+    updateInputs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "nixpkgs" ];
+      description = "Flake inputs the nightly run updates.";
+    };
+
+    hosts = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      example = [
+        "web1"
+        "db1"
+      ];
+      description = ''
+        nixosConfigurations to build. null: every one the flake has, so a
+        new host is covered without an edit here.
+      '';
+    };
+
+    dates = lib.mkOption {
+      type = lib.types.str;
+      default = "02:30";
+      description = ''
+        systemd calendar expression for when to run. Early enough to be done
+        before the hosts' nightly upgrade (services.gitDeploy.autoUpgrade.dates,
+        04:00 plus up to 45 minutes by default); a host that starts before
+        the new lock is pushed just pulls nothing new tonight.
+      '';
+    };
+
+    timeout = lib.mkOption {
+      type = lib.types.str;
+      default = "90min";
+      description = "TimeoutStartSec of the run: update, builds, checks and upload together.";
+    };
+
+    flakeCheck = {
+      enable = lib.mkEnableOption ''
+        `nix flake check` on every nightly lock: all checks but the ones
+        named by vmTestsAttr after the host builds, holding the lock back
+        when one fails; those after the push, in git-deploy-flake-check-vm,
+        only reporting'';
+
+      vmTestsAttr = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "lib.vmTestsAfterPush";
+        description = ''
+          Flake attribute that evaluates to a list of check names (of this
+          system) to run after the lock push instead of before it: long or
+          timing-sensitive tests that should not hold every host's updates
+          back. null: every check runs before the push, and there is no
+          git-deploy-flake-check-vm unit.
+        '';
+      };
+    };
+
+    uploadCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = lib.literalExpression ''"''${pkgs.nix}/bin/nix copy --to s3://cache?region=eu-1"'';
+      description = ''
+        Command run after the builds and checks, before the push, with the
+        built system toplevels (out-links under `stateDir`/systems) appended
+        as arguments: fills a binary cache, so the hosts substitute tonight's
+        lock instead of building it. A failure holds the lock back. Its
+        credentials and tools go into the unit as usual, e.g.
+        `systemd.services.git-deploy-prebuild.serviceConfig.EnvironmentFile`
+        and `.path`. null: nothing is uploaded.
+      '';
+    };
+
+    signingKeyFile = lib.mkOption {
+      type = lib.types.str;
+      example = "/run/secrets/git_signing_key";
+      description = ''
+        SSH private key the lock commit is signed with, readable by root. Its
+        public half belongs in the hosts'
+        services.gitDeploy.autoUpgrade.verifySignatures.lockOnlySigners.
+      '';
+    };
+
+    sshKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = upgrade.deployKeyFile;
+      defaultText = lib.literalExpression "config.services.gitDeploy.autoUpgrade.deployKeyFile";
+      description = ''
+        SSH private key for fetching from and pushing to the flake's git
+        repo; it needs write access. Null leaves the choice of key to ssh's
+        own configuration.
+      '';
+    };
+
+    gitAuthorName = lib.mkOption {
+      type = lib.types.str;
+      default = "${config.networking.hostName} git-deploy-prebuild";
+      defaultText = lib.literalExpression ''"''${config.networking.hostName} git-deploy-prebuild"'';
+      description = "Author and committer name of the lock commit.";
+    };
+
+    gitAuthorEmail = lib.mkOption {
+      type = lib.types.str;
+      default = upgrade.gitAuthorEmail;
+      defaultText = lib.literalExpression "config.services.gitDeploy.autoUpgrade.gitAuthorEmail";
+      description = "Author and committer email of the lock commit.";
+    };
+
+    stateDir = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "/var/lib/git-deploy-prebuild";
+      description = ''
+        State directory of the run. `systems/` holds the out-links of the
+        last built hosts (GC roots until the next run); an upload command
+        may keep its own state next to it.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = upgrade.verifySignatures.enable;
+        message = "services.gitDeploy.prebuild needs services.gitDeploy.autoUpgrade.verifySignatures: it pulls and rebases only onto verified commits.";
+      }
+    ];
+
+    systemd.services.git-deploy-prebuild = {
+      description = "Update flake.lock, build every host and push the lock";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      restartIfChanged = false;
+      path = [
+        config.nix.package
+        pkgs.git
+        pkgs.openssh
+        pkgs.jq
+        config.systemd.package
+      ];
+      environment = {
+        GIT_AUTHOR_NAME = cfg.gitAuthorName;
+        GIT_AUTHOR_EMAIL = cfg.gitAuthorEmail;
+        GIT_COMMITTER_NAME = cfg.gitAuthorName;
+        GIT_COMMITTER_EMAIL = cfg.gitAuthorEmail;
+        GIT_SSH_COMMAND =
+          "ssh "
+          + lib.optionalString (cfg.sshKeyFile != null) "-i ${cfg.sshKeyFile} -o IdentitiesOnly=yes "
+          + "-o StrictHostKeyChecking=yes";
+        # Sign every commit this unit makes (the lock commit and its
+        # rebase) - git config from the environment, so the checkout's own
+        # config stays untouched.
+        GIT_CONFIG_COUNT = "3";
+        GIT_CONFIG_KEY_0 = "gpg.format";
+        GIT_CONFIG_VALUE_0 = "ssh";
+        GIT_CONFIG_KEY_1 = "user.signingkey";
+        GIT_CONFIG_VALUE_1 = cfg.signingKeyFile;
+        GIT_CONFIG_KEY_2 = "commit.gpgsign";
+        GIT_CONFIG_VALUE_2 = "true";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStopPost = "${resetLock}";
+        ExecStart = prebuild;
+        TimeoutStartSec = cfg.timeout;
+        TimeoutStopSec = "10min";
+        PrivateTmp = true;
+        Nice = 10;
+      };
+    };
+
+    systemd.timers.git-deploy-prebuild = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.dates;
+        Persistent = true;
+      };
+    };
+
+    systemd.services.git-deploy-flake-check-vm = lib.mkIf vmUnit {
+      description = "Run the flake's VM tests on the lock the nightly prebuild pushed";
+      # Started by the prebuild; after it also when started by hand.
+      after = [ "git-deploy-prebuild.service" ];
+      restartIfChanged = false;
+      path = [
+        config.nix.package
+        pkgs.git
+        pkgs.jq
+        pkgs.coreutils
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = vmCheck;
+        TimeoutStartSec = "60min";
+        PrivateTmp = true;
+        Nice = 10;
+      };
+    };
+
+    # This host's own upgrade pulls what the prebuild pushes. Never both at
+    # once - its reset of flake.lock would pull the rug from under the run -
+    # and with After= it waits for a run still going, so it switches to
+    # tonight's lock rather than yesterday's. The VM tests too: they keep the
+    # CPU busy.
+    systemd.services.nixos-upgrade.after = lib.mkIf config.system.autoUpgrade.enable (
+      [ "git-deploy-prebuild.service" ] ++ lib.optional vmUnit "git-deploy-flake-check-vm.service"
+    );
+
+    # The same for the nightly GC: the prebuild keeps its results as
+    # out-links under stateDir/systems, but a build still running has no
+    # link yet, and its fresh outputs would be swept. The prebuild is
+    # Type=oneshot, so its start job stays queued until the script exits,
+    # and a start job for nix-gc queued meanwhile waits behind it (After=
+    # delays a job while the other unit still has a job, not only inside one
+    # transaction). The VM tests' outputs have no GC root either.
+    systemd.services.nix-gc.after = lib.mkIf config.nix.gc.automatic (
+      [ "git-deploy-prebuild.service" ] ++ lib.optional vmUnit "git-deploy-flake-check-vm.service"
+    );
+  };
+}

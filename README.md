@@ -6,12 +6,15 @@ Pull-based deploys for NixOS hosts that keep their configuration as a git checko
 - **Deploy holds.** `nixos-git-deploy try` switches a host to a topic branch and holds it there: the nightly upgrade skips the host until the branch is merged, then lifts the hold by itself.
 - **Tries with a dead-man switch.** `nixos-git-deploy try-confirm` arms a rollback timer on the host *before* it activates anything, activates the branch with `switch-to-configuration test` in a detached unit, and keeps it only when you confirm from your workstation that the host is still reachable. No answer, no connection, or `n`, and the host switches – or reboots – back to the generation it ran before. A watchdog takes the same way back early when the host loses its network.
 
+The lock-only signer has a module of its own: **the nightly prebuild** runs on one build host, updates the flake's inputs, builds every host of the flake, runs `nix flake check` as a gate, hands the built systems to an upload command of your choice (a binary cache), and only then commits `flake.lock`, signed with its lock-only key, and pushes it. The hosts pull that lock in their own upgrade and substitute instead of building.
+
 Tested with nixpkgs 26.05 on x86_64-linux (hosts) and aarch64-darwin (workstation).
 
 | Output | What it is |
 |---|---|
-| `nixosModules.default` | All three modules below, with [nixos-textfile-metrics](https://github.com/tioan/nixos-textfile-metrics) for their metrics |
+| `nixosModules.default` | All modules below, with [nixos-textfile-metrics](https://github.com/tioan/nixos-textfile-metrics) for their metrics |
 | `nixosModules.auto-upgrade` | `services.gitDeploy.autoUpgrade`: the nightly pull, signature check and switch |
+| `nixosModules.prebuild` | `services.gitDeploy.prebuild`: the nightly `flake.lock` update, build, check, upload and signed push on a build host |
 | `nixosModules.hold` | `services.gitDeploy.hold`: `nixos-hold`, a metric and a login warning |
 | `nixosModules.try-confirm-watchdog` | `services.gitDeploy.tryConfirm.watchdog`: the early way back of `try-confirm` |
 | `packages.<system>.nixos-git-deploy` | The workstation side: `try`, `try-confirm`, `switch`, `hold-check`, `release`, `status` |
@@ -29,7 +32,7 @@ Tested with nixpkgs 26.05 on x86_64-linux (hosts) and aarch64-darwin (workstatio
 ```nix
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.1.0";
+  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.2.0";
   inputs.git-deploy.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
@@ -81,6 +84,25 @@ On the host, `/etc/nixos` is a clone of the repository with `main` as its upstre
 }
 ```
 
+On the build host that owns `flake.lock`, in addition to the upgrade above (its `lockOnlySigners` entry is this host's signing key):
+
+```nix
+{ config, pkgs, ... }:
+{
+  services.gitDeploy.prebuild = {
+    enable = true;
+    updateInputs = [ "nixpkgs" ];
+    signingKeyFile = "/run/secrets/git_signing_key"; # public half: lockOnlySigners.builder
+    sshKeyFile = "/run/secrets/git_push_key"; # needs write access
+    flakeCheck.enable = true;
+    # Built toplevels are appended as arguments.
+    uploadCommand = "${pkgs.nix}/bin/nix copy --to 's3://nix-cache?endpoint=s3.example.org'";
+  };
+  # Credentials for the upload, as for any unit.
+  systemd.services.git-deploy-prebuild.serviceConfig.EnvironmentFile = "/run/secrets/cache_env";
+}
+```
+
 Pinning the host key of your git forge (`programs.ssh.knownHosts`) is up to you: the upgrade connects with `StrictHostKeyChecking=yes`.
 
 Merges made with a forge's web button are signed with the forge's key, not yours, and are refused – merge locally with a signed merge commit (`git merge -S`) and push.
@@ -125,6 +147,32 @@ Also: a failed run puts `flake.lock` back, and so does the start of the next run
   expr: time() - nixos_upgrade_last_success_seconds > 3 * 86400
 ```
 
+### `services.gitDeploy.prebuild`
+
+| Option | Default | Description |
+|---|---|---|
+| `enable` | `false` | The nightly lock owner (unit `git-deploy-prebuild`). Needs `autoUpgrade.verifySignatures`, whose pull it uses. |
+| `flakeDir` | `autoUpgrade.flakeDir` | The flake's git checkout. |
+| `updateInputs` | `[ ]` | Inputs to update (`nix flake update`). |
+| `hosts` | `null` | `nixosConfigurations` to build; null builds every one. |
+| `dates` | `"02:30"` | When to run (systemd calendar); before the hosts' upgrade. |
+| `timeout` | `"90min"` | `TimeoutStartSec` of the whole run. |
+| `flakeCheck.enable` | `false` | `nix flake check` and every check built as a gate before the push. |
+| `flakeCheck.vmTestsAttr` | `null` | Flake attribute with a list of check names to run after the push instead (unit `git-deploy-flake-check-vm`, reporting only). |
+| `uploadCommand` | `null` | Run before the push with the built toplevels as arguments; a failure holds the lock back. |
+| `signingKeyFile` | (required) | SSH key the lock commit is signed with. |
+| `sshKeyFile` | `autoUpgrade.deployKeyFile` | SSH key for fetch and push; needs write access. |
+| `gitAuthorName` | `<host> git-deploy-prebuild` | Author and committer of the lock commit. |
+| `gitAuthorEmail` | `autoUpgrade.gitAuthorEmail` | Author and committer email. |
+| `stateDir` | (read-only) | `/var/lib/git-deploy-prebuild`; `systems/` holds the last built toplevels as GC roots. |
+
+A run pulls (verified), updates, builds every host, runs the gate and the upload, and commits and pushes only if all of that passed – one host that does not build holds the lock back for all of them. A push that is rejected because the upstream moved is retried after a rebase onto it, but only when the new upstream passes the same signature check. A failed run puts `flake.lock` back. This host's own `nixos-upgrade` and `nix-gc` are ordered after the run. Metrics: `<prefix>git_deploy_prebuild_last_success_timestamp_seconds` and `_duration_seconds` after every successful run, `<prefix>flake_check_failed_checks{part="gate"|"vm"}`, `_last_run_timestamp_seconds` and `_duration_seconds` after every check run, passed or failed.
+
+```yaml
+- alert: GitDeployPrebuildStale
+  expr: time() - git_deploy_prebuild_last_success_timestamp_seconds > 2 * 86400
+```
+
 ### `services.gitDeploy.hold`
 
 | Option | Default | Description |
@@ -160,9 +208,10 @@ The rollback waits for an activation that is still running instead of switching 
 
 ## Tests
 
-`nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also two NixOS VM tests:
+`nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also three NixOS VM tests:
 
 - `auto-upgrade`: a local origin signed with nixpkgs' snakeoil keys; unsigned and unknown tips are refused before the rebuild, signed and lock-only commits are pulled, a leftover or broken `flake.lock` is put back, a hold skips the run, a merged hold is lifted.
+- `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not.
 - `try-confirm`: unconfirmed tries roll back, confirmed ones stay; the user-manager case; reboot mode on systemd-boot and GRUB, including the refusals; the watchdog firing on a cut-off host and staying quiet on a short outage.
 
 ## Credits

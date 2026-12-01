@@ -5,6 +5,7 @@
   imports = [
     ./auto-upgrade.nix
     ./hold.nix
+    ./prebuild.nix
     ./try-confirm-watchdog.nix
   ];
 }
