@@ -14,7 +14,10 @@
 #     signed, and refused when it is not;
 #   - a lock commit that could not be pushed (upstream refused, origin
 #     unreachable) is reset, so this host's own pull and the next run go
-#     through once upstream moved on.
+#     through once upstream moved on;
+#   - an optional input group goes into the lock when its build passes,
+#     and when it fails only the group is reset while the rest is pushed,
+#     with metrics either way.
 { pkgs, textfileMetrics }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -30,8 +33,12 @@ let
         url = "git+file:///srv/dep";
         flake = false;
       };
+      inputs.extra = {
+        url = "git+file:///srv/extra";
+        flake = false;
+      };
       outputs =
-        { self, dep }:
+        { self, dep, extra }:
         let
           sh = name: cmd: derivation {
             inherit name;
@@ -52,6 +59,10 @@ let
             slow = sh "slow" (run "slow");
           };
           lib.vmTestsAfterPush = [ "slow" ];
+          # The optional group's build.
+          packages."${system}".extra = sh "extra" (
+            if builtins.pathExists ./broken-extra then "exit 1" else "echo ''${extra.rev} > $out"
+          );
         };
     }
   '';
@@ -134,6 +145,10 @@ pkgs.testers.runNixOSTest {
         updateInputs = [ "dep" ];
         signingKeyFile = "/root/builder";
         uploadCommand = "${upload}";
+        optionalGroups.extra = {
+          inputs = [ "extra" ];
+          build = [ "packages.${system}.extra" ];
+        };
         flakeCheck = {
           enable = true;
           vmTestsAttr = "lib.vmTestsAfterPush";
@@ -142,7 +157,10 @@ pkgs.testers.runNixOSTest {
       # Only started by the test script.
       systemd.timers.git-deploy-prebuild.wantedBy = lib.mkForce [ ];
 
-      environment.systemPackages = [ pkgs.openssh ];
+      environment.systemPackages = [
+        pkgs.openssh
+        pkgs.jq
+      ];
       # For the test script's commits, in /etc/gitconfig.
       programs.git = {
         enable = true;
@@ -167,12 +185,20 @@ pkgs.testers.runNixOSTest {
         "echo '${keys.snakeOilEd25519PublicKey}' > /root/alice.pub",
         "echo '${keys.snakeOilPublicKey}' > /root/builder.pub",
         "git init -q /srv/dep",
+        "git init -q /srv/extra",
         "git init -q --bare /srv/origin.git",
         "git clone -q /srv/origin.git /root/work",
     )
 
     def move_dep():
         machine.succeed("echo $RANDOM >> /srv/dep/data && git -C /srv/dep add data && git -C /srv/dep commit -q -m dep")
+
+    def move_extra():
+        machine.succeed("echo $RANDOM >> /srv/extra/data && git -C /srv/extra add data && git -C /srv/extra commit -q -m extra")
+
+    def locked(rev, name):
+        return machine.succeed(
+            f"git -C /srv/origin.git show {rev}:flake.lock | jq -r .nodes.{name}.locked.rev").strip()
 
     def commit(key, *cmds):
         """Run cmds in the work clone, commit everything (signed with key, or unsigned), push."""
@@ -219,6 +245,7 @@ pkgs.testers.runNixOSTest {
         return tip
 
     move_dep()
+    move_extra()
     # Untracked files are invisible to a git flake: add before locking.
     first = commit("alice", "cp ${flake} flake.nix", "echo test > README", "git add -A", "nix flake lock")
     machine.succeed(f"git clone -q /srv/origin.git {flake}")
@@ -235,12 +262,38 @@ pkgs.testers.runNixOSTest {
             f"grep -q '^test_flake_check_failed_checks{{part=\"vm\"}} 0$' {textfiles}/flake-check-vm.prom", timeout=120)
         machine.succeed("journalctl -u git-deploy-flake-check-vm.service | grep -q 'git-deploy-flake-check-vm: slow'")
 
+    with subtest("an optional group whose build passes goes into the lock"):
+        move_extra()
+        extra_rev = machine.succeed("git -C /srv/extra rev-parse HEAD").strip()
+        prebuild_ok()
+        lock = lock_only_on(lock)
+        assert locked(lock, "extra") == extra_rev, "the group's update is not in the lock"
+        machine.succeed("grep -q /var/lib/git-deploy-prebuild/groups/extra/ /run/uploaded")
+        machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_success{{group=\"extra\"}} 1$' {textfiles}/git-deploy-prebuild-group-extra.prom")
+
     with subtest("a night with nothing new pushes nothing, a stale host link goes"):
         machine.succeed("ln -s /var/empty /var/lib/git-deploy-prebuild/systems/gone")
         prebuild_ok()
         assert origin() == lock, "pushed without a change"
         machine.succeed("test ! -L /var/lib/git-deploy-prebuild/systems/gone")
         machine.fail("grep -q systems/gone /run/uploaded")
+
+    with subtest("a failing optional group is reset, the rest is pushed"):
+        base = commit("alice", "touch broken-extra")
+        extra_before = locked(base, "extra")
+        move_dep()
+        move_extra()
+        dep_rev = machine.succeed("git -C /srv/dep rev-parse HEAD").strip()
+        prebuild_ok()
+        lock = lock_only_on(base)
+        assert locked(lock, "dep") == dep_rev, "the core update was not pushed"
+        assert locked(lock, "extra") == extra_before, "the failed group's update went into the lock"
+        machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'optional group extra failed'")
+        machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_success{{group=\"extra\"}} 0$' {textfiles}/git-deploy-prebuild-group-extra.prom")
+        machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_last_success_timestamp_seconds{{group=\"extra\"}} [0-9]' {textfiles}/git-deploy-prebuild-group-extra.prom")
+        # Last night's outputs stay uploaded and GC roots.
+        machine.succeed("grep -q /var/lib/git-deploy-prebuild/groups/extra/ /run/uploaded")
+        commit("alice", "git rm -q broken-extra")
 
     with subtest("a host that fails to build holds the lock back"):
         broken = commit("alice", "touch broken-b")

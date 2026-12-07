@@ -159,18 +159,26 @@ Also: a failed run puts `flake.lock` back, and so does the start of the next run
 | `timeout` | `"90min"` | `TimeoutStartSec` of the whole run. |
 | `flakeCheck.enable` | `false` | `nix flake check` and every check built as a gate before the push. |
 | `flakeCheck.vmTestsAttr` | `null` | Flake attribute with a list of check names to run after the push instead (unit `git-deploy-flake-check-vm`, reporting only). |
-| `uploadCommand` | `null` | Run before the push with the built toplevels as arguments; a failure holds the lock back. |
+| `optionalGroups.<name>.inputs` | – | Inputs of an optional group, updated after the core inputs are built and checked. |
+| `optionalGroups.<name>.build` | – | Flake attributes that must build for the group's update to go into the lock. |
+| `optionalGroups.<name>.store` | `null` | Store to build them in (`--eval-store auto`, e.g. `ssh-ng://builder@mac?ssh-key=...` for another platform; the user there need not be trusted); the outputs are copied back. null: built here. |
+| `optionalGroups.<name>.timeout` | `3600` | Seconds per step (update, build, copy); a builder that does not answer fails the group, not the run. |
+| `uploadCommand` | `null` | Run before the push with the built toplevels (and the optional groups' outputs) as arguments; a failure holds the lock back. |
 | `signingKeyFile` | (required) | SSH key the lock commit is signed with. |
 | `sshKeyFile` | `autoUpgrade.deployKeyFile` | SSH key for fetch and push; needs write access. |
 | `gitAuthorName` | `<host> git-deploy-prebuild` | Author and committer of the lock commit. |
 | `gitAuthorEmail` | `autoUpgrade.gitAuthorEmail` | Author and committer email. |
-| `stateDir` | (read-only) | `/var/lib/git-deploy-prebuild`; `systems/` holds the last built toplevels as GC roots. |
+| `stateDir` | (read-only) | `/var/lib/git-deploy-prebuild`; `systems/` holds the last built toplevels as GC roots, `groups/<name>/` the optional groups' outputs. |
 
 A run pulls (verified), updates, builds every host, runs the gate and the upload, and commits and pushes only if all of that passed – one host that does not build holds the lock back for all of them. A push that is rejected because the upstream moved is retried after a rebase onto it, but only when the new upstream passes the same signature check. A failed run puts `flake.lock` back, and a lock commit it could not push is reset to the verified commit the run built on (also when the run was killed, or at the start of the next run after a reboot), so later fast-forward pulls in the checkout keep working. This host's own `nixos-upgrade` and `nix-gc` are ordered after the run. Metrics: `<prefix>git_deploy_prebuild_last_success_timestamp_seconds` and `_duration_seconds` after every successful run, `<prefix>flake_check_failed_checks{part="gate"|"vm"}`, `_last_run_timestamp_seconds` and `_duration_seconds` after every check run, passed or failed.
+
+**Optional input groups** are for inputs that may fall behind without holding back everything else, say the inputs only a Mac uses, built on that Mac. After the hosts are built and the gate passed, each group in turn updates its inputs and builds its attributes. If that fails, or the builder does not answer within `timeout`, only that group's part of `flake.lock` goes back to where it was, and the run pushes the rest. The gate does not run again on the group's update: the group's own builds are its check. The outputs of the last night a group built stay as GC roots and go to the upload command. Metrics: `<prefix>git_deploy_prebuild_group_success{group}` (1 or 0, every run) and `<prefix>git_deploy_prebuild_group_last_success_timestamp_seconds{group}`.
 
 ```yaml
 - alert: GitDeployPrebuildStale
   expr: time() - git_deploy_prebuild_last_success_timestamp_seconds > 2 * 86400
+- alert: GitDeployPrebuildGroupBehind
+  expr: time() - git_deploy_prebuild_group_last_success_timestamp_seconds > 3 * 86400
 ```
 
 ### `services.gitDeploy.hold`
@@ -211,7 +219,7 @@ The rollback waits for an activation that is still running instead of switching 
 `nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also three NixOS VM tests:
 
 - `auto-upgrade`: a local origin signed with nixpkgs' snakeoil keys; unsigned and unknown tips are refused before the rebuild, signed and lock-only commits are pulled, a leftover or broken `flake.lock` is put back, a hold skips the run, a merged hold is lifted.
-- `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not; a lock commit that could not be pushed (upstream refused, origin unreachable) is reset, so this host's own pull and the next run go through once upstream moved on.
+- `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not; a lock commit that could not be pushed (upstream refused, origin unreachable) is reset, so this host's own pull and the next run go through once upstream moved on; an optional input group goes into the lock when its build passes, and when it fails only the group is reset while the rest is pushed.
 - `try-confirm`: unconfirmed tries roll back, confirmed ones stay; the user-manager case; reboot mode on systemd-boot and GRUB, including the refusals; the watchdog firing on a cut-off host and staying quiet on a short outage.
 
 ## Credits

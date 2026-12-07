@@ -101,6 +101,86 @@ let
     else
       "printf '%s\\n' ${lib.escapeShellArgs cfg.hosts}";
 
+  # Optional input groups (optionalGroups): after the core inputs are built
+  # and checked, each group's inputs are updated and its builds run; a group
+  # that fails is taken back out of the lock, the rest goes ahead.
+  groupNames = lib.attrNames cfg.optionalGroups;
+
+  # group-metrics <group> <ok>: whether the group's update made it into the
+  # last run's lock, and since when it last did - carried over from the
+  # previous file on a failure, so an alert can tell "failed tonight" from
+  # "failing for a week".
+  groupMetrics = pkgs.writeShellScript "git-deploy-prebuild-group-metrics" ''
+    set -eu
+    group=$1 ok=$2
+    file=${textfileDir}/git-deploy-prebuild-group-$group.prom
+    now=$(${pkgs.coreutils}/bin/date +%s)
+    last=$now
+    if [ "$ok" != 1 ]; then
+      last=$(${pkgs.gnused}/bin/sed -n 's/^${prefix}git_deploy_prebuild_group_last_success_timestamp_seconds{[^}]*} //p' "$file" 2>/dev/null || true)
+    fi
+    {
+      echo "# HELP ${prefix}git_deploy_prebuild_group_success 1 if the optional input group's update built and went into the last prebuild's lock, 0 if it was reset."
+      echo "# TYPE ${prefix}git_deploy_prebuild_group_success gauge"
+      echo "${prefix}git_deploy_prebuild_group_success{group=\"$group\"} $ok"
+      if [ -n "$last" ]; then
+        echo "# HELP ${prefix}git_deploy_prebuild_group_last_success_timestamp_seconds Unix time the optional input group's update last went into the lock."
+        echo "# TYPE ${prefix}git_deploy_prebuild_group_last_success_timestamp_seconds gauge"
+        echo "${prefix}git_deploy_prebuild_group_last_success_timestamp_seconds{group=\"$group\"} $last"
+      fi
+    } >"$file.tmp"
+    ${writeProm} "$file" ${pkgs.coreutils}/bin/cat "$file.tmp"
+    ${pkgs.coreutils}/bin/rm -f "$file.tmp"
+  '';
+
+  # One group: update its inputs, build its attributes (in its store if it
+  # has one, then copy the outputs here), and keep the new out-links only if
+  # all of it went through; else flake.lock goes back to how it was before
+  # the group.
+  runGroup =
+    name: g:
+    let
+      t = "timeout --kill-after=60 ${toString g.timeout}";
+      build =
+        attr:
+        if g.store == null then
+          ''${t} nix build -L --no-link --print-out-paths ".#${attr}"''
+        else
+          ''${t} nix build -L --no-link --print-out-paths --eval-store auto --store ${lib.escapeShellArg g.store} ".#${attr}"'';
+    in
+    ''
+      echo "git-deploy-prebuild: optional group ${name}"
+      cp flake.lock "$groupTmp/lock"
+      rm -rf "$groupTmp/links" && mkdir -p "$groupTmp/links"
+      ok=1
+      ${t} nix flake update ${lib.escapeShellArgs g.inputs} || ok=0
+      ${lib.concatImapStrings (i: attr: ''
+        if [ "$ok" = 1 ]; then
+          if outs=$(${build attr}); then
+            ${lib.optionalString (g.store != null) ''
+              ${t} nix copy --no-check-sigs --from ${lib.escapeShellArg g.store} $outs || ok=0
+            ''}
+            n=0
+            for o in $outs; do
+              n=$((n + 1))
+              [ "$ok" = 1 ] && nix build --out-link "$groupTmp/links/${toString i}-$n" "$o" || ok=0
+            done
+          else
+            ok=0
+          fi
+        fi
+      '') g.build}
+      if [ "$ok" = 1 ]; then
+        rm -rf ${stateDir}/groups/${name}
+        mkdir -p ${stateDir}/groups
+        mv "$groupTmp/links" ${stateDir}/groups/${name}
+      else
+        echo "git-deploy-prebuild: optional group ${name} failed - its inputs stay as they were, the rest goes ahead" >&2
+        cp "$groupTmp/lock" flake.lock
+      fi
+      ${groupMetrics} ${name} "$ok"
+    '';
+
   prebuild = pkgs.writeShellScript "git-deploy-prebuild" ''
     set -euo pipefail
     started=$(date +%s)
@@ -170,11 +250,33 @@ let
         exit 1
       fi
     ''}
+    ${lib.optionalString (groupNames != [ ]) ''
+
+      # The optional groups, one after the other on top of the core lock.
+      # Not covered by the gate above: their own builds are their check.
+      groupTmp=$(mktemp -d)
+      ${lib.concatStrings (lib.mapAttrsToList runGroup cfg.optionalGroups)}
+      rm -rf "$groupTmp"
+      # A group no longer configured keeps no GC roots.
+      for d in ${stateDir}/groups/*; do
+        [ -e "$d" ] || continue
+        case " ${toString groupNames} " in
+          *" ''${d##*/} "*) ;;
+          *) rm -rf "$d" ;;
+        esac
+      done
+      builtLock=$(sha256sum <flake.lock)
+    ''}
     ${lib.optionalString (cfg.uploadCommand != null) ''
 
       # Before the push: a host that pulls the new lock finds the cache
-      # already filled.
-      ${cfg.uploadCommand} ${stateDir}/systems/*
+      # already filled. The optional groups' outputs too, from tonight or,
+      # for a group that failed, from the last night it built.
+      ${cfg.uploadCommand} ${stateDir}/systems/*${
+        lib.optionalString (
+          groupNames != [ ]
+        ) " $(find ${stateDir}/groups -mindepth 2 -maxdepth 2 2>/dev/null)"
+      }
     ''}
 
     # A pull or reset in ${flakeDir} during the run would otherwise end it
@@ -284,6 +386,55 @@ in
       '';
     };
 
+    optionalGroups = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            inputs = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              example = [
+                "nixpkgs-darwin"
+                "nix-darwin"
+              ];
+              description = "Flake inputs of the group, updated after the core inputs.";
+            };
+            build = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              example = [ "darwinConfigurations.mac.system" ];
+              description = "Flake attributes that must build for the group's update to go into the lock.";
+            };
+            store = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "ssh-ng://builder@mac?ssh-key=/run/secrets/builder_key";
+              description = ''
+                Store to build in, with `--eval-store auto`: evaluated here,
+                built there (e.g. a machine of another platform; its user
+                need not be trusted), then copied here, where the upload
+                finds them. null: built here.
+              '';
+            };
+            timeout = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = 3600;
+              description = "Seconds each step of the group (update, build, copy) may take; a builder that does not answer fails the group, not the run.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Input groups that may fall behind without holding back the rest:
+        after the core inputs (`updateInputs`) are built and checked, each
+        group's inputs are updated and its `build` attributes built. A group
+        that fails - a build, or a builder that does not answer - is reset
+        in the lock and the run goes on with the rest. Its outputs are kept
+        as GC roots under `stateDir`/groups/<name> and handed to the upload
+        command. Metrics: `<prefix>git_deploy_prebuild_group_success{group}`
+        and `_group_last_success_timestamp_seconds{group}`.
+      '';
+    };
+
     dates = lib.mkOption {
       type = lib.types.str;
       default = "02:30";
@@ -386,6 +537,10 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = lib.all (n: builtins.match "[A-Za-z0-9_-]+" n != null) groupNames;
+        message = "services.gitDeploy.prebuild.optionalGroups: names must be [A-Za-z0-9_-]+ (directories and metric labels).";
+      }
       {
         assertion = upgrade.verifySignatures.enable;
         message = "services.gitDeploy.prebuild needs services.gitDeploy.autoUpgrade.verifySignatures: it pulls and rebases only onto verified commits.";
