@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.1 – 2026-12-12
+
+Fixes for NixOS 26.11 (the same as v0.3.1 on the v0.3 line).
+
+- `nixos-hold`: refresh the hold metric with `systemctl restart --no-block`. A `start` issued while the writer still ran from the previous refresh (`set`, then `merged` a moment later) was merged into that run, which could have read the hold file before it changed; the metric then stayed stale until the next timer run.
+- Tests: import `ssh-keys.nix` as `pkgs.path + "/…"` instead of an interpolated string, which `nix flake check` could report as "path … is not valid" in a store without that copy.
+- Test `try-confirm`: find the systemd-boot entry of the new generation by its `init=` path. 26.11's systemd-boot names entries `nixos-<contents hash>.conf`, no longer `…-specialisation-new.conf`.
+
+## v0.3.1 – 2026-12-12
+
+The fixes of v0.4.1, on the v0.3 line (metric names as in v0.3.0).
+
 ## v0.4.0 – 2026-12-12
 
 **Breaking:** timestamp metrics follow the [Prometheus naming conventions](https://prometheus.io/docs/practices/naming/) (`_timestamp_seconds` for Unix times). The values are unchanged.

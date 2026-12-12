@@ -291,9 +291,14 @@ pkgs.testers.runNixOSTest {
         r.shutdown()
 
     # systemd-boot: a one-shot entry (EFI variable) on the new generation.
+    # Found by its init= path, not its id: up to 26.05 the id was
+    # nixos-generation-1-specialisation-new.conf, from 26.11 on it is
+    # nixos-<contents hash>.conf.
     def sd_set(r):
+        r_new = r.succeed("readlink -f /run/current-system/specialisation/new").strip()
         entry = r.succeed(
-            "bootctl list --json=short | jq -r 'map(select(.id | contains(\"specialisation\"))) | .[0].id'").strip()
+            "bootctl list --json=short | jq -r --arg init 'init=" + r_new + "/init'"
+            " 'map(select(.options // \"\" | split(\" \") | index($init))) | .[0].id'").strip()
         assert entry != "null", r.succeed("bootctl list --no-pager")
         r.succeed(f"bootctl set-oneshot {entry}")
 
