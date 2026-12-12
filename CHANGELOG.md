@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.7 – 2026-12-12
+
+Test only (the same as v0.4.7 on main; [tioan/nixlab#1215](https://github.com/tioan/nixlab/issues/1215)).
+
+- Test `upgrade-window`: arm the timer again when arming fired it at once. In the case without the fix that happens on half of all draws; the one-off slot was then spent and the test failed on an empty `NextElapseUSecRealtime` instead of arming again.
+
 ## v0.3.4 – 2026-12-12
 
 The prebuild evaluates and builds once instead of once per host and check ([tioan/nixlab#326](https://github.com/tioan/nixlab/issues/326)).

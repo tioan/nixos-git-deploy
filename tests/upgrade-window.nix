@@ -77,8 +77,16 @@ pkgs.testers.runNixOSTest {
         return int(m.succeed("date +%s").strip())
 
     def next_elapse(m):
+        """The next elapse in epoch seconds; None once a one-off slot fired."""
         out = m.succeed("systemctl show --timestamp=unix -P NextElapseUSecRealtime nixos-upgrade.timer").strip()
-        return int(out.lstrip("@"))
+        return int(out.lstrip("@")) if out else None
+
+    def settled(m):
+        """Wait until no nixos-upgrade run is starting or running."""
+        m.wait_until_succeeds(
+            "systemctl show -P ActiveState nixos-upgrade.service | grep -qvxE 'activating|active|deactivating'",
+            timeout=60,
+        )
 
     def runs(m):
         return len(m.succeed("cat /run/upgrade-runs 2>/dev/null || true").split())
@@ -125,9 +133,12 @@ pkgs.testers.runNixOSTest {
         # Arming may already fire it; that is no switch, so arm again.
         for _ in range(10):
             arm(before, now(before) - 90, "3min")
-            if runs(before) == 0 and next_elapse(before) > now(before) + 5:
+            elapse = next_elapse(before)
+            if elapse is not None and elapse > now(before) + 5 and runs(before) == 0:
                 break
-        assert runs(before) == 0, "could not arm the timer without it firing"
+            settled(before)
+        else:
+            raise AssertionError("could not arm the timer without it firing")
         for _ in range(10):
             status = switch(before)
             if runs(before) > 0:
