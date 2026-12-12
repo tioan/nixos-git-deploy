@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.2 – 2026-12-12
+
+Test only (the same as v0.4.2 on main).
+
+- Test `try-confirm`: wider confirmation windows. On a loaded build host the 1 min timer fired before the test confirmed, and the reboot took the VM away under the test driver.
+
 ## v0.3.1 – 2026-12-12
 
 Fixes for NixOS 26.11, on the v0.3 line (metric names unchanged; v0.4.x renames them).

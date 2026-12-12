@@ -151,6 +151,9 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    # The windows are wide on purpose: a loaded build host can stall the
+    # test driver for tens of seconds between two commands, and a 1 min
+    # timer then fires before the test's next step.
     arm = "${../cli/try-confirm-arm.sh}"
     keep = "${../cli/try-confirm-keep.sh}"
 
@@ -181,14 +184,14 @@ pkgs.testers.runNixOSTest {
             "systemctl show -P ActiveState user@0.service | grep -qxE 'inactive|failed'", timeout=120)
 
     def rolled_back():
-        machine.wait_until_succeeds(f"test \"$(readlink -f /run/current-system)\" = {old}", timeout=150)
+        machine.wait_until_succeeds(f"test \"$(readlink -f /run/current-system)\" = {old}", timeout=300)
         machine.wait_until_succeeds("test \"$(cat /etc/try-confirm-generation)\" = old", timeout=30)
         machine.wait_until_fails("systemctl is-active --quiet nixos-confirm-rollback.service", timeout=60)
         machine.fail("systemctl is-active --quiet nixos-confirm-rollback.timer")
 
     with subtest("the arming SSH session closes, root's user manager goes down"):
         no_user_manager()
-        machine.succeed(f"{ssh} bash -s -- {new} 3 < {arm}")
+        machine.succeed(f"{ssh} bash -s -- {new} 10 < {arm}")
         machine.wait_until_fails("systemctl is-active --quiet nixos-confirm-activate.service", timeout=150)
         state = machine.succeed(
             "systemctl show -P ActiveState,Result,ExecMainStatus nixos-confirm-activate.service | paste -sd/").strip()
@@ -211,7 +214,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("unconfirmed: the timer survives the activation and rolls back"):
         no_user_manager()
-        machine.succeed(f"bash -s -- {new} 1 < {arm}")
+        machine.succeed(f"bash -s -- {new} 3 < {arm}")
         activated()
         machine.succeed("systemctl is-active --quiet nixos-confirm-rollback.timer")
         rolled_back()
@@ -226,12 +229,12 @@ pkgs.testers.runNixOSTest {
 
     with subtest("confirmed: the new generation stays past the deadline"):
         no_user_manager()
-        machine.succeed(f"bash -s -- {new} 1 < {arm}")
+        machine.succeed(f"bash -s -- {new} 3 < {arm}")
         activated()
         machine.succeed(f"NIXOS_NO_CHECK=1 bash -s -- {new} < {keep}")
         machine.fail("systemctl is-active --quiet nixos-confirm-rollback.timer")
         assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == new
-        machine.sleep(80)
+        machine.sleep(200)
         assert machine.succeed("readlink -f /run/current-system").strip() == new
         assert generation() == "new"
 
@@ -265,7 +268,7 @@ pkgs.testers.runNixOSTest {
             assert "switch or reboot" in out, out
 
         with subtest(f"{r.name}: reboot mode, unconfirmed: the timer reboots into the old generation"):
-            r.succeed(f"bash -s -- {r_new} 1 reboot < {arm}")
+            r.succeed(f"bash -s -- {r_new} 3 reboot < {arm}")
             activated()
             r.succeed("systemctl is-active --quiet nixos-confirm-rollback.timer")
             # The test driver starts QEMU with -no-reboot: the guest's reboot
@@ -278,11 +281,12 @@ pkgs.testers.runNixOSTest {
             r.fail("systemctl is-active --quiet nixos-confirm-rollback.timer")
 
         with subtest(f"{r.name}: reboot mode, confirmed: the new generation stays and boots next"):
-            r.succeed(f"bash -s -- {r_new} 1 reboot < {arm}")
+            # Confirmed by hand, long before the window ends; that a confirmed
+            # try outlives its deadline is the switch-mode case above.
+            r.succeed(f"bash -s -- {r_new} 10 reboot < {arm}")
             activated()
             r.succeed(f"NIXOS_NO_CHECK=1 bash -s -- {r_new} < {keep}")
             r.fail("systemctl is-active --quiet nixos-confirm-rollback.timer")
-            r.sleep(80)
             runs(r_new, "new")
             r.shutdown()
             r.start()
