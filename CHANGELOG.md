@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.4 – 2026-12-12
+
+The prebuild evaluates and builds once instead of once per host and check (the same as v0.3.4 on the v0.3 line; [tioan/nixlab#326](https://github.com/tioan/nixlab/issues/326)).
+
+- Every host's toplevel comes from one `nix eval` and one `nix build --keep-going`, so the hosts build side by side. A host that does not evaluate or build is still named (`failed to build: <host>`): when the one evaluation fails, the hosts are evaluated one by one.
+- The checks before the push likewise. Only a check that failed is built once more, alone, by its derivation; before, every check was rebuilt one by one, each with its own evaluation (16 min on a night with 116 checks).
+- New option `flakeCheck.maxJobs`: `--max-jobs` for the checks' build. With the daemon's 16 jobs, 53 NixOS VM tests ran up to 16 guests at once (44.5 GB memory peak, swap), and timing tests failed under that load.
+
 ## v0.4.3 – 2026-12-12
 
 Test only (the same as v0.3.2 on the v0.3 line).

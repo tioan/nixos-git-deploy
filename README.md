@@ -157,11 +157,12 @@ Also: a failed run puts `flake.lock` back, and so does the start of the next run
 | `enable` | `false` | The nightly lock owner (unit `git-deploy-prebuild`). Needs `autoUpgrade.verifySignatures`, whose pull it uses. |
 | `flakeDir` | `autoUpgrade.flakeDir` | The flake's git checkout. |
 | `updateInputs` | `[ ]` | Inputs to update (`nix flake update`). |
-| `hosts` | `null` | `nixosConfigurations` to build; null builds every one. |
+| `hosts` | `null` | `nixosConfigurations` to build; null builds every one. All of them come from one evaluation and one build; a host that does not evaluate or build is named in the log. |
 | `dates` | `"02:30"` | When to run (systemd calendar); before the hosts' upgrade. |
 | `timeout` | `"90min"` | `TimeoutStartSec` of the whole run. |
 | `flakeCheck.enable` | `false` | `nix flake check` and every check built as a gate before the push. |
 | `flakeCheck.vmTestsAttr` | `null` | Flake attribute with a list of check names to run after the push instead (unit `git-deploy-flake-check-vm`, reporting only). |
+| `flakeCheck.maxJobs` | `null` | `--max-jobs` for building the checks before the push (VM tests: memory and timing); null: the daemon's. A failed check is built once more, alone. |
 | `optionalGroups.<name>.inputs` | – | Inputs of an optional group, updated after the core inputs are built and checked. |
 | `optionalGroups.<name>.build` | – | Flake attributes that must build for the group's update to go into the lock. |
 | `optionalGroups.<name>.store` | `null` | Store to build them in (`--eval-store auto`, e.g. `ssh-ng://builder@mac?ssh-key=...` for another platform; the user there need not be trusted); the outputs are copied back. null: built here. |
