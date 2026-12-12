@@ -181,6 +181,71 @@ let
       ${groupMetrics} ${name} "$ok"
     '';
 
+  maxJobsFlag = lib.optionalString (fc.maxJobs != null) "--max-jobs ${toString fc.maxJobs}";
+
+  # Shell functions of the run: many attributes from one evaluation, built
+  # in one go, and which of them did not make it. Per attribute, `nix
+  # build` would evaluate the flake anew each time - with the updated (so
+  # uncommitted) flake.lock without the evaluation cache.
+  drvFunctions = ''
+    # evalDrvs <attr> <suffix> <file> <name>...: "<name> <drvPath>" lines
+    # for <attr>.<name>.<suffix> into <file>, from one evaluation. If that
+    # fails, each on its own: a name that does not evaluate is then missing
+    # from <file>, for the caller to report.
+    evalDrvs() {
+      local attr=$1 suffix=$2 file=$3 names n d
+      shift 3
+      names=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != ""))')
+      if nix eval --json ".#$attr" --apply \
+        "s: builtins.listToAttrs (map (n: { name = n; value = (builtins.getAttr n s).$suffix; }) (builtins.fromJSON '''$names'''))" \
+        | jq -r 'to_entries[] | "\(.key) \(.value)"' >"$file"; then
+        return 0
+      fi
+      echo "git-deploy-prebuild: evaluating $attr in one go failed - one by one" >&2
+      : >"$file"
+      for n in "$@"; do
+        if d=$(nix eval --raw ".#$attr.\"$n\".$suffix"); then
+          echo "$n $d" >>"$file"
+        fi
+      done
+    }
+
+    # drvOf <name> <file>: the derivation evalDrvs found for <name>.
+    drvOf() {
+      local n d
+      while read -r n d; do
+        if [ "$n" = "$1" ]; then
+          echo "$d"
+          return 0
+        fi
+      done <"$2"
+      return 1
+    }
+
+    # buildDrvs <file> [flag...]: every derivation in <file>, in one build;
+    # one that fails does not stop the others (--keep-going). Which ones
+    # made it, builtOutputs tells.
+    buildDrvs() {
+      local file=$1 n d targets=()
+      shift
+      while read -r n d; do
+        targets+=("$d^*")
+      done <"$file"
+      [ ''${#targets[@]} -gt 0 ] || return 0
+      nix build -L --no-link --keep-going "$@" "''${targets[@]}" || true
+    }
+
+    # builtOutputs <drvPath>: its output paths if all of them are in the
+    # store, else it fails.
+    builtOutputs() {
+      local outs
+      outs=$(nix-store --query --outputs "$1") || return 1
+      # shellcheck disable=SC2086
+      nix-store --check-validity $outs 2>/dev/null || return 1
+      echo $outs
+    }
+  '';
+
   prebuild = pkgs.writeShellScript "git-deploy-prebuild" ''
     set -euo pipefail
     started=$(date +%s)
@@ -200,15 +265,25 @@ let
     builtHead=$(git rev-parse HEAD)
     builtLock=$(sha256sum <flake.lock)
 
-    # The out-links double as GC roots: a nightly GC must not collect
-    # tonight's builds before the hosts have fetched them.
+    ${drvFunctions}
+    drvTmp=$(mktemp -d)
+
+    # Every host from one evaluation and one build, side by side; a host
+    # that does not evaluate or build is named below. The out-links double
+    # as GC roots: a nightly GC must not collect tonight's builds before the
+    # hosts have fetched them.
     hosts=$(${hostsCmd})
     mkdir -p ${stateDir}/systems
+    echo "git-deploy-prebuild: building$(printf ' %s' $hosts)"
+    evalDrvs nixosConfigurations config.system.build.toplevel.drvPath "$drvTmp/hosts" $hosts
+    buildDrvs "$drvTmp/hosts"
     failed=""
     for h in $hosts; do
-      echo "git-deploy-prebuild: building $h"
-      nix build -L --out-link ${stateDir}/systems/$h \
-        ".#nixosConfigurations.$h.config.system.build.toplevel" || failed="$failed $h"
+      if d=$(drvOf "$h" "$drvTmp/hosts") && outs=$(builtOutputs "$d"); then
+        nix build --out-link ${stateDir}/systems/$h $outs
+      else
+        failed="$failed $h"
+      fi
     done
     # One host that does not build holds the lock back for all of them: they
     # would only try to build the same failure themselves, from source.
@@ -232,16 +307,24 @@ let
       # something, and it holds the lock back like a host build. First every
       # output evaluated (`nix flake check` without building; a failure
       # there counts as the one check "flake-outputs"), then the checks
-      # built in one go; only when that fails one by one, for the names -
-      # which also gives a VM test that failed on timing a second run, alone.
+      # from one evaluation, built in one go (at most flakeCheck.maxJobs at
+      # once); a check that failed there is built once more, alone - which
+      # gives a VM test that failed on timing under load a second run.
       checkStarted=$(date +%s)
       checkFailed=""
       nix flake check --no-build || checkFailed=" flake-outputs"
       gate=$(nix eval --json .#checks.${system} --apply builtins.attrNames \
         | jq -r --argjson vm ${vmTestsJson "."} '.[] | select(. as $n | $vm | index($n) | not)')
-      if [ -n "$gate" ] && ! nix build --no-link -L --keep-going $(printf '.#checks.${system}.%s ' $gate); then
+      if [ -n "$gate" ]; then
+        evalDrvs checks.${system} drvPath "$drvTmp/checks" $gate
+        buildDrvs "$drvTmp/checks" ${maxJobsFlag}
         for c in $gate; do
-          nix build --no-link ".#checks.${system}.$c" || checkFailed="$checkFailed $c"
+          if ! d=$(drvOf "$c" "$drvTmp/checks"); then
+            checkFailed="$checkFailed $c"
+          elif ! builtOutputs "$d" >/dev/null; then
+            echo "git-deploy-prebuild: check $c failed, once more alone"
+            nix build --no-link "$d^*" || checkFailed="$checkFailed $c"
+          fi
         done
       fi
       ${flakeCheckMetrics} gate "$checkStarted" "$(wc -w <<<"$checkFailed")"
@@ -469,6 +552,20 @@ in
           timing-sensitive tests that should not hold every host's updates
           back. null: every check runs before the push, and there is no
           git-deploy-flake-check-vm unit.
+        '';
+      };
+
+      maxJobs = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        example = 4;
+        description = ''
+          How many derivations the checks before the push build at once
+          (`--max-jobs`). NixOS VM tests take a guest's memory each and
+          time their steps: with the daemon's max-jobs on a large builder,
+          dozens of guests at once can push it into swap and timing tests
+          over their limits. A check that failed is built once more, alone,
+          either way. null: the nix daemon's max-jobs.
         '';
       };
     };

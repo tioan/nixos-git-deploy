@@ -8,8 +8,10 @@
 #     checks named by vmTestsAttr run after the push; metrics are written;
 #   - a night with nothing new pushes nothing and still succeeds, and drops
 #     the link of a host no longer built;
-#   - a host that fails to build, a failing check or a failing upload holds
-#     the lock back and leaves the checkout clean;
+#   - a host that fails to build or to evaluate (named, though all hosts
+#     come from one evaluation and one build), a failing check (built once
+#     more alone, the others not) or a failing upload holds the lock back
+#     and leaves the checkout clean;
 #   - an upstream that moved during the run is rebased onto when it is
 #     signed, and refused when it is not;
 #   - a lock commit that could not be pushed (upstream refused, origin
@@ -47,7 +49,11 @@ let
             args = [ "-c" cmd ];
           };
           run = name: if builtins.pathExists (./. + "/broken-''${name}") then "exit 1" else "echo ''${dep.rev} > $out";
-          host = name: { config.system.build.toplevel = sh name (run name); };
+          # A file noeval-<name> makes that host fail to evaluate.
+          host = name: {
+            config.system.build.toplevel =
+              if builtins.pathExists (./. + "/noeval-''${name}") then throw "noeval" else sh name (run name);
+          };
         in
         {
           nixosConfigurations = {
@@ -56,6 +62,7 @@ let
           };
           checks."${system}" = {
             gate = sh "gate" (run "gate");
+            other = sh "other" (run "other");
             slow = sh "slow" (run "slow");
           };
           lib.vmTestsAfterPush = [ "slow" ];
@@ -152,6 +159,7 @@ pkgs.testers.runNixOSTest {
         flakeCheck = {
           enable = true;
           vmTestsAttr = "lib.vmTestsAfterPush";
+          maxJobs = 1;
         };
       };
       # Only started by the test script.
@@ -302,11 +310,23 @@ pkgs.testers.runNixOSTest {
         assert origin() == broken, "pushed a lock a host failed to build"
         machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'failed to build: b'")
 
+    with subtest("a host that does not evaluate is named and holds the lock back"):
+        broken = commit("alice", "git rm -q broken-b", "touch noeval-a")
+        prebuild_fails()
+        assert origin() == broken, "pushed a lock a host failed to evaluate on"
+        machine.succeed(
+            "journalctl -u git-deploy-prebuild.service | grep -q 'evaluating nixosConfigurations in one go failed'",
+            "journalctl -u git-deploy-prebuild.service | grep -q 'failed to build: a - '",
+        )
+
     with subtest("a failing check holds the lock back"):
-        broken = commit("alice", "git rm -q broken-b", "touch broken-gate")
+        broken = commit("alice", "git rm -q noeval-a", "touch broken-gate")
         prebuild_fails()
         assert origin() == broken, "pushed a lock a check failed on"
         machine.succeed(f"grep -q '^test_flake_check_failed_checks{{part=\"gate\"}} 1$' {textfiles}/flake-check-gate.prom")
+        # Only the failed check runs again, alone.
+        machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'check gate failed, once more alone'")
+        machine.fail("journalctl -u git-deploy-prebuild.service | grep -q 'check other failed'")
         fixed = commit("alice", "git rm -q broken-gate")
 
     with subtest("a failing upload holds the lock back"):
