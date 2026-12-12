@@ -47,6 +47,12 @@ die() {
 
 ssh_t() { ssh -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$@"; }
 
+# nixos-rebuild-ng appends its own ControlMaster/ControlPath/ControlPersist
+# (a master per run in a temporary directory) after NIX_SSHOPTS, so it never
+# reuses a master from the workstation's ssh_config, and a security key asks
+# again on every run. Empty, ssh_config decides; a value set by the caller wins.
+export NIXOS_REBUILD_SSH_DEFAULT_OPTS="${NIXOS_REBUILD_SSH_DEFAULT_OPTS-}"
+
 # The checks try and try-confirm share; prints the branch.
 preflight() {
   local base=$1 branch
@@ -200,6 +206,14 @@ try_confirm() {
     exit 1
   fi
 
+  # The loop may have ridden a master opened before the change: that only
+  # shows the old session survived. One login of its own (ControlPath=none)
+  # shows a new one gets in too.
+  if ! ssh_t -o ControlPath=none "$addr" true; then
+    echo "$addr answers only over the connection opened before the change - a new SSH login fails." >&2
+    echo "It rolls back by itself when its timer runs out." >&2
+    exit 1
+  fi
   echo "$addr is reachable and runs $branch."
   read -r -p "Keep it? The timer rolls back otherwise. [y/N] " answer || answer=""
   if [ "$answer" != y ]; then

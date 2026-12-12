@@ -213,10 +213,14 @@ A run pulls (verified), updates, builds every host, runs the gate and the upload
 1. Checks: on a topic branch, clean tree, based on `--base` (default `origin/main`); no other branch holds the host; no earlier try waits for its answer.
 2. Builds the system (`nixos-rebuild build`, optionally on `--build-host`).
 3. On the host ([cli/try-confirm-arm.sh](cli/try-confirm-arm.sh)): arms `nixos-confirm-rollback.timer` and checks that it is active; in reboot mode first checks that the boot loader's default entry is the running generation (systemd-boot/lanzaboote via `bootctl`, or GRUB). Starts the old generation's watchdog where it has one. Then activates the new system with `switch-to-configuration test` in a unit of its own, holding a root login session so root's user manager survives the closing SSH session.
-4. Waits until the activation has finished and the host answers under its own name, then asks `Keep it? [y/N]` – only on a terminal; piped input is refused.
+4. Waits until the activation has finished and the host answers under its own name, then logs in once more over a connection of its own (`ControlPath=none`): the wait may have reused an SSH master opened before the change, which only shows that the old session survived. Then asks `Keep it? [y/N]` – only on a terminal; piped input is refused.
 5. On `y` ([cli/try-confirm-keep.sh](cli/try-confirm-keep.sh)): stops the watchdog and the timer, refuses if the rollback already started, sets the system profile and boot entry, and writes the hold. Anything else: the way back.
 
 The rollback waits for an activation that is still running instead of switching back in the middle of it.
+
+### SSH connections
+
+The CLI sets `NIXOS_REBUILD_SSH_DEFAULT_OPTS` to empty unless you set it yourself. nixos-rebuild-ng would otherwise append its own `ControlMaster`/`ControlPath`/`ControlPersist` (a master per run in a temporary directory) after `NIX_SSHOPTS` and never reuse a master from your `ssh_config` – with a FIDO key that means a PIN or touch on every run. So your `ssh_config` decides: with `ControlMaster auto`, `ControlPath` and `ControlPersist` there, one login per host serves every run while the master lasts; without them each SSH call opens its own connection. To get nixos-rebuild's defaults back, set the variable to them, e.g. `NIXOS_REBUILD_SSH_DEFAULT_OPTS='-o ControlMaster=auto -o ControlPath=/tmp/ssh-%C -o ControlPersist=60'`.
 
 ## Tests
 
