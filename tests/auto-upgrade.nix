@@ -11,7 +11,7 @@
 #     goes ahead; the hold metric follows the hold.
 { pkgs, textfileMetrics }:
 let
-  keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+  keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   flakeDir = "/var/lib/flake";
   textfiles = "/var/lib/prometheus-node-exporter-text-files";
 in

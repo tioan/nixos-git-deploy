@@ -20,7 +20,7 @@
 #     with metrics either way.
 { pkgs, textfileMetrics }:
 let
-  keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+  keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   inherit (pkgs.stdenv.hostPlatform) system;
   flakeDir = "/var/lib/flake";
   textfiles = "/var/lib/prometheus-node-exporter-text-files";

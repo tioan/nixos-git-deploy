@@ -30,7 +30,12 @@ writeShellApplication {
   text = ''
     hold=${holdFile}
     field() { sed -n "s/^$1=//p" "$hold" | head -n1; }
-    refresh() { systemctl start --no-block deploy-hold-metrics.service 2>/dev/null || true; }
+    # restart, not start: a start while the writer still runs from the
+    # previous refresh (set, then merged a moment later) is merged into that
+    # run, which may have read the hold file before it changed - the metric
+    # then stays stale until the next timer run. A restart job runs again
+    # after it.
+    refresh() { systemctl restart --no-block deploy-hold-metrics.service 2>/dev/null || true; }
 
     case "''${1:-status}" in
       status)
