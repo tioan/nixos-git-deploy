@@ -136,9 +136,12 @@ After the branch is merged and the host has pulled it, its next upgrade lifts th
 | `dates` | `"04:00"` | When to run (systemd calendar). |
 | `allowReboot` | `true` | Reboot after a kernel or initrd change. |
 | `rebootWindow` | `null` | `{ lower; upper; }`, HH:MM. |
+| `switchWaitSec` | `1800` | How long a run waits for a switch that is already running before it skips (not fails). |
 | `rebootDueCommand` | `null` | Asked after a successful switch without a new kernel; exit 0 reboots anyway. |
 | `deployKeyFile` | `null` | SSH key for the repository; null uses ssh's own configuration. |
 | `gitAuthorEmail` | `<host>@<domain>` | Git identity of the unit. |
+
+The timer spreads the runs over 45 minutes after `dates` with a delay that is fixed per host (`FixedRandomDelay`, from the machine ID): a delay drawn anew would be drawn again whenever systemd arms the timer again, during every switch too, and inside the window "today's slot + a new delay" can already lie in the past – a deploy at 04:09 would start the upgrade at once, in the middle of its own switch. A run that starts while a switch is running (a deploy, another `nixos-rebuild switch`) waits for it first, before the hold check, so the two switches never collide on nixos-rebuild's transient unit.
 
 Also: a failed run puts `flake.lock` back, and so does the start of the next run; with `services.gitDeploy.hold` enabled a held host skips the run (the unit ends as skipped, not failed). The time of the last successful run is written as `<prefix>nixos_upgrade_last_success_timestamp_seconds` to the textfile collector's directory, `<prefix>` being `services.textfileMetrics.metricPrefix`. An alert on it catches upgrades that have stopped for any reason, a refused tip included:
 
@@ -216,10 +219,11 @@ The rollback waits for an activation that is still running instead of switching 
 
 ## Tests
 
-`nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also three NixOS VM tests:
+`nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also four NixOS VM tests:
 
 - `auto-upgrade`: a local origin signed with nixpkgs' snakeoil keys; unsigned and unknown tips are refused before the rebuild, signed and lock-only commits are pulled, a leftover or broken `flake.lock` is put back, a hold skips the run, a merged hold is lifted.
 - `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not; a lock commit that could not be pushed (upstream refused, origin unreachable) is reset, so this host's own pull and the next run go through once upstream moved on; an optional input group goes into the lock when its build passes, and when it fails only the group is reset while the rest is pushed.
+- `upgrade-window`: a switch inside the upgrade window; with the module as it was up to v0.4.1 it fires the timer, the two switches collide and the deploy's ends with status 4; with the fixed delay reloads and switches leave the next run where it was, and a run started during a switch waits for it.
 - `try-confirm`: unconfirmed tries roll back, confirmed ones stay; the user-manager case; reboot mode on systemd-boot and GRUB, including the refusals; the watchdog firing on a cut-off host and staying quiet on a short outage.
 
 ## Credits

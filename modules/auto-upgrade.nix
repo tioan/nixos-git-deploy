@@ -18,6 +18,31 @@ let
   cfg = config.services.gitDeploy.autoUpgrade;
   hold = config.services.gitDeploy.hold;
 
+  # The unit nixos-rebuild runs switch-to-configuration in, for every
+  # switch: a deploy's, try-confirm's and this upgrade's own.
+  switchUnit = "nixos-rebuild-switch-to-configuration.service";
+
+  # Runs as the first ExecCondition, see the note at the unit below.
+  waitForSwitch = pkgs.writeShellScript "auto-upgrade-wait-for-switch" ''
+    deadline=$(( $(${pkgs.coreutils}/bin/date +%s) + ${toString cfg.switchWaitSec} ))
+    said=
+    while :; do
+      case "$(${config.systemd.package}/bin/systemctl show -P ActiveState ${switchUnit})" in
+        activating | active | deactivating | reloading) ;;
+        *) exit 0 ;;
+      esac
+      if [ -z "$said" ]; then
+        echo "${switchUnit} is running - waiting for that switch to finish"
+        said=1
+      fi
+      if [ "$(${pkgs.coreutils}/bin/date +%s)" -ge "$deadline" ]; then
+        echo "${switchUnit} still running after ${toString cfg.switchWaitSec}s - skipping this run"
+        exit 1
+      fi
+      ${pkgs.coreutils}/bin/sleep 5
+    done
+  '';
+
   # Runs as ExecStopPost, see the note at the unit below.
   resetLock = pkgs.writeShellScript "auto-upgrade-git-reset-lock" ''
     [ "$SERVICE_RESULT" = success ] && exit 0
@@ -156,6 +181,16 @@ in
       description = "Restrict automatic reboots to this time window. Null means no restriction beyond `dates`.";
     };
 
+    switchWaitSec = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1800;
+      description = ''
+        How long a run waits, before anything else, for a switch that is
+        already running (another `nixos-rebuild switch`, a deploy) to
+        finish. A run still waiting after this time is skipped, not failed.
+      '';
+    };
+
     rebootDueCommand = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -229,6 +264,15 @@ in
       flags = [ "-L" ];
       dates = cfg.dates;
       randomizedDelaySec = "45min";
+      # A delay derived from the machine ID and the unit name rather than
+      # drawn anew. systemd draws it whenever it arms the timer again: on
+      # every daemon-reload and during a switch's activation. The base is
+      # the last trigger, so inside the window "today's slot + a new delay"
+      # can already lie in the past, and the timer fires at once: a deploy at 04:09 started the upgrade in the middle
+      # of its own switch (tioan/nixlab#1215). With a fixed delay a reload
+      # computes the same time again; before it the timer waits, after it
+      # the timer has already run today.
+      fixedRandomDelay = true;
       persistent = true;
       allowReboot = cfg.allowReboot;
       rebootWindow = cfg.rebootWindow;
@@ -285,9 +329,19 @@ in
       # `nixos-hold merged` also lifts a hold whose branch has been merged
       # and pulled into the checkout meanwhile. The running system's
       # nixos-hold, by its profile path.
-      serviceConfig.ExecCondition = lib.mkIf hold.enable [
-        (pkgs.writeShellScript "auto-upgrade-git-hold" "/run/current-system/sw/bin/nixos-hold merged ${toString cfg.flakeDir}")
-      ];
+      #
+      # Before that, wait for a switch that is already running: this run's
+      # own switch would fail on the transient unit nixos-rebuild uses for
+      # every switch ("…switch-to-configuration.service was already
+      # loaded"), and the switch that runs reports the failed upgrade as its
+      # own failure (status 4). First, so that a hold set by that switch's
+      # deploy (`try`) is seen by the check after it.
+      serviceConfig.ExecCondition = [
+        "${waitForSwitch}"
+      ]
+      ++ lib.optional hold.enable (
+        pkgs.writeShellScript "auto-upgrade-git-hold" "/run/current-system/sw/bin/nixos-hold merged ${toString cfg.flakeDir}"
+      );
 
       # Update the flake inputs before system.autoUpgrade's own script builds
       # and switches. Not `--update-input <input>` in `flags`: nix warns that

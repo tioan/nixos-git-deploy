@@ -74,6 +74,11 @@
                 inherit pkgs;
                 textfileMetrics = textfile-metrics.nixosModules.default;
               };
+              # A switch inside the upgrade window (tioan/nixlab#1215).
+              upgrade-window = import ./tests/upgrade-window.nix {
+                inherit pkgs;
+                textfileMetrics = textfile-metrics.nixosModules.default;
+              };
               try-confirm = import ./tests/try-confirm.nix { inherit pkgs; };
             };
         };
