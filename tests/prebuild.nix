@@ -17,7 +17,7 @@
 #     through once upstream moved on;
 #   - an optional input group goes into the lock when its build passes,
 #     and when it fails only the group is reset while the rest is pushed,
-#     with metrics either way.
+#     with metrics either way, which promtool accepts.
 { pkgs, textfileMetrics }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -160,6 +160,7 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         pkgs.openssh
         pkgs.jq
+        pkgs.prometheus.cli
       ];
       # For the test script's commits, in /etc/gitconfig.
       programs.git = {
@@ -291,6 +292,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed("journalctl -u git-deploy-prebuild.service | grep -q 'optional group extra failed'")
         machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_success{{group=\"extra\"}} 0$' {textfiles}/git-deploy-prebuild-group-extra.prom")
         machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_last_success_timestamp_seconds{{group=\"extra\"}} [0-9]' {textfiles}/git-deploy-prebuild-group-extra.prom")
+        # Every file the prebuild writes passes promtool's lint.
+        machine.succeed(
+            f"for f in {textfiles}/git-deploy-prebuild.prom {textfiles}/git-deploy-prebuild-group-extra.prom "
+            f"{textfiles}/flake-check-gate.prom {textfiles}/flake-check-vm.prom; do promtool check metrics < $f || exit 1; done")
         # Last night's outputs stay uploaded and GC roots.
         machine.succeed("grep -q /var/lib/git-deploy-prebuild/groups/extra/ /run/uploaded")
         commit("alice", "git rm -q broken-extra")

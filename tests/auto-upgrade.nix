@@ -8,7 +8,8 @@
 #   - a flake.lock left modified is put back before the pull;
 #   - a failed rebuild puts flake.lock back (ExecStopPost);
 #   - a hold skips the run (not failed), a merged hold is lifted and the run
-#     goes ahead; the hold metric follows the hold.
+#     goes ahead; the hold metric follows the hold;
+#   - promtool check metrics accepts the success and the hold metric.
 { pkgs, textfileMetrics }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -61,7 +62,10 @@ pkgs.testers.runNixOSTest {
         git rev-parse HEAD > /run/rebuilt
       '';
 
-      environment.systemPackages = [ pkgs.openssh ];
+      environment.systemPackages = [
+        pkgs.openssh
+        pkgs.prometheus.cli
+      ];
       # For the test script's commits, in /etc/gitconfig.
       programs.git = {
         enable = true;
@@ -126,7 +130,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start nixos-upgrade.service")
         assert head() == signed, "signed tip not pulled"
         assert rebuilt() == signed, "signed tip not built"
-        machine.succeed(f"grep -q '^test_nixos_upgrade_last_success_seconds [0-9]' {textfiles}/nixos-upgrade.prom")
+        machine.succeed(f"grep -q '^test_nixos_upgrade_last_success_timestamp_seconds [0-9]' {textfiles}/nixos-upgrade.prom")
+        machine.succeed(f"promtool check metrics < {textfiles}/nixos-upgrade.prom")
 
     with subtest("a lock-only commit on a signed tip is pulled"):
         lock = commit("builder", "flake.lock")
@@ -156,8 +161,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("rm -f /run/rebuilt")
         machine.succeed("nixos-hold set topic 0123456789abcdef0123456789abcdef01234567 alice@workstation")
         machine.wait_until_succeeds(
-            f"grep -q '^test_deploy_hold_since_seconds{{branch=\"topic\",commit=\"0123456789abcdef0123456789abcdef01234567\"}} [0-9]' "
+            f"grep -q '^test_deploy_hold_since_timestamp_seconds{{branch=\"topic\",commit=\"0123456789abcdef0123456789abcdef01234567\"}} [0-9]' "
             f"{textfiles}/writers/deploy-hold-metrics/deploy-hold.prom", timeout=60)
+        machine.succeed(f"promtool check metrics < {textfiles}/writers/deploy-hold-metrics/deploy-hold.prom")
         held = commit("alice", "README")
         machine.succeed("systemctl start nixos-upgrade.service")
         assert head() == signed, "a held host pulled"
@@ -173,6 +179,6 @@ pkgs.testers.runNixOSTest {
         assert head() == held
         assert rebuilt() == held
         machine.wait_until_succeeds(
-            f"! grep -q deploy_hold_since_seconds{{ {textfiles}/writers/deploy-hold-metrics/deploy-hold.prom", timeout=60)
+            f"! grep -q deploy_hold_since_timestamp_seconds{{ {textfiles}/writers/deploy-hold-metrics/deploy-hold.prom", timeout=60)
   '';
 }

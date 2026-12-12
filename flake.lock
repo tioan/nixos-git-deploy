@@ -29,16 +29,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1795307277,
-        "narHash": "sha256-sJMAkvECf0TB0hDi1OjQ/aIv7Pwn15G2sfUOU2TfzNA=",
+        "lastModified": 1797030819,
+        "narHash": "sha256-CWCI/ANrIHcR2OrtHl9AK4lggtesEBUdMQI+WkP5W9A=",
         "owner": "tioan",
         "repo": "nixos-textfile-metrics",
-        "rev": "e156ba77f4f18a6f4fc1203a09d0ed70b4dc8399",
+        "rev": "7498cf5a78caf7b4255b7ed02aff1d7b9d1e74e6",
         "type": "github"
       },
       "original": {
         "owner": "tioan",
-        "ref": "v0.1.0",
+        "ref": "v0.2.0",
         "repo": "nixos-textfile-metrics",
         "type": "github"
       }

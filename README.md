@@ -32,7 +32,7 @@ Tested with nixpkgs 26.05 on x86_64-linux (hosts) and aarch64-darwin (workstatio
 ```nix
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.2.1";
+  inputs.git-deploy.url = "github:tioan/nixos-git-deploy/v0.4.0";
   inputs.git-deploy.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
@@ -140,11 +140,11 @@ After the branch is merged and the host has pulled it, its next upgrade lifts th
 | `deployKeyFile` | `null` | SSH key for the repository; null uses ssh's own configuration. |
 | `gitAuthorEmail` | `<host>@<domain>` | Git identity of the unit. |
 
-Also: a failed run puts `flake.lock` back, and so does the start of the next run; with `services.gitDeploy.hold` enabled a held host skips the run (the unit ends as skipped, not failed). The time of the last successful run is written as `<prefix>nixos_upgrade_last_success_seconds` to the textfile collector's directory, `<prefix>` being `services.textfileMetrics.metricPrefix`. An alert on it catches upgrades that have stopped for any reason, a refused tip included:
+Also: a failed run puts `flake.lock` back, and so does the start of the next run; with `services.gitDeploy.hold` enabled a held host skips the run (the unit ends as skipped, not failed). The time of the last successful run is written as `<prefix>nixos_upgrade_last_success_timestamp_seconds` to the textfile collector's directory, `<prefix>` being `services.textfileMetrics.metricPrefix`. An alert on it catches upgrades that have stopped for any reason, a refused tip included:
 
 ```yaml
 - alert: NixosUpgradeStale
-  expr: time() - nixos_upgrade_last_success_seconds > 3 * 86400
+  expr: time() - nixos_upgrade_last_success_timestamp_seconds > 3 * 86400
 ```
 
 ### `services.gitDeploy.prebuild`
@@ -191,7 +191,7 @@ A run pulls (verified), updates, builds every host, runs the gate and the upload
 | `commands.release` | `"nixos-git-deploy release $(hostname)"` | How to drop a hold, as the login warning after 48 h suggests. |
 | `package` | (read-only) | `nixos-hold` for `file`. |
 
-`nixos-hold [status | get | set <branch> <commit> <by> | clear | merged <repo>]` – `merged` exits 0 when nothing holds the host back from `<repo>`'s HEAD, lifting a hold whose commit is in that history. The metric `<prefix>deploy_hold_since_seconds{branch,commit}` has one sample while a hold exists.
+`nixos-hold [status | get | set <branch> <commit> <by> | clear | merged <repo>]` – `merged` exits 0 when nothing holds the host back from `<repo>`'s HEAD, lifting a hold whose commit is in that history. The metric `<prefix>deploy_hold_since_timestamp_seconds{branch,commit}` has one sample while a hold exists.
 
 ### `services.gitDeploy.tryConfirm.watchdog`
 

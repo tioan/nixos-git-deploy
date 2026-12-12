@@ -2,7 +2,7 @@
   description = "Pull-based NixOS deploys from a git checkout: signature-checked nightly upgrades, a nightly flake.lock prebuild, deploy holds, and tries with automatic rollback unless confirmed";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  inputs.textfile-metrics.url = "github:tioan/nixos-textfile-metrics/v0.1.0";
+  inputs.textfile-metrics.url = "github:tioan/nixos-textfile-metrics/v0.2.0";
   inputs.textfile-metrics.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =

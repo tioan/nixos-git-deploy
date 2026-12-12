@@ -34,9 +34,9 @@ let
     set -eu
     out=${textfileDir}/nixos-upgrade.prom
     {
-      echo "# HELP ${prefix}nixos_upgrade_last_success_seconds Unix time of the last successful nixos-upgrade run."
-      echo "# TYPE ${prefix}nixos_upgrade_last_success_seconds gauge"
-      echo "${prefix}nixos_upgrade_last_success_seconds $(${pkgs.coreutils}/bin/date +%s)"
+      echo "# HELP ${prefix}nixos_upgrade_last_success_timestamp_seconds Unix time of the last successful nixos-upgrade run."
+      echo "# TYPE ${prefix}nixos_upgrade_last_success_timestamp_seconds gauge"
+      echo "${prefix}nixos_upgrade_last_success_timestamp_seconds $(${pkgs.coreutils}/bin/date +%s)"
     } > "$out.tmp"
     ${pkgs.coreutils}/bin/chmod 0644 "$out.tmp"
     ${pkgs.coreutils}/bin/mv "$out.tmp" "$out"

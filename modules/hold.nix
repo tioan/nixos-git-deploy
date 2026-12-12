@@ -17,7 +17,7 @@
 # `nixos-git-deploy release`).
 #
 # Visibility: a node_exporter textfile metric
-# (<metricPrefix>deploy_hold_since_seconds, one sample while a hold exists)
+# (<metricPrefix>deploy_hold_since_timestamp_seconds, one sample while a hold exists)
 # and a warning in every interactive login shell on the host.
 {
   config,
@@ -93,11 +93,11 @@ in
       file = "deploy-hold.prom";
       path = [ pkgs.gnused ];
       script = ''
-        echo "# HELP ${prefix}deploy_hold_since_seconds Unix time a topic branch was deployed with ${cfg.commands.try}; absent without a hold."
-        echo "# TYPE ${prefix}deploy_hold_since_seconds gauge"
+        echo "# HELP ${prefix}deploy_hold_since_timestamp_seconds Unix time a topic branch was deployed with ${cfg.commands.try}; absent without a hold."
+        echo "# TYPE ${prefix}deploy_hold_since_timestamp_seconds gauge"
         if [ -e ${holdFile} ]; then
           f() { sed -n "s/^$1=//p" ${holdFile} | head -n1 | tr -d '"\\'; }
-          echo "${prefix}deploy_hold_since_seconds{branch=\"$(f branch)\",commit=\"$(f commit)\"} $(f since)"
+          echo "${prefix}deploy_hold_since_timestamp_seconds{branch=\"$(f branch)\",commit=\"$(f commit)\"} $(f since)"
         fi
       '';
       timer = {
