@@ -208,12 +208,24 @@ try_confirm() {
 
   # The loop may have ridden a master opened before the change: that only
   # shows the old session survived. One login of its own (ControlPath=none)
-  # shows a new one gets in too.
-  if ! ssh_t -o ControlPath=none "$addr" true; then
-    echo "$addr answers only over the connection opened before the change - a new SSH login fails." >&2
-    echo "It rolls back by itself when its timer runs out." >&2
-    exit 1
-  fi
+  # shows a new one gets in too. A failed login may be the workstation's
+  # fault (a security key busy or not answering), so it can be tried again
+  # while the timer leaves time.
+  while ! ssh_t -o ControlPath=none "$addr" true; do
+    echo "$addr answers only over the connection opened before the change - a new SSH login failed." >&2
+    if [ "$(date +%s)" -lt "$deadline" ]; then
+      read -r -p "Try the login again? The timer rolls back otherwise. [Y/n] " answer || answer=n
+    else
+      answer=n
+    fi
+    case "$answer" in
+      "" | y | Y) ;;
+      *)
+        echo "It rolls back by itself when its timer runs out." >&2
+        exit 1
+        ;;
+    esac
+  done
   echo "$addr is reachable and runs $branch."
   read -r -p "Keep it? The timer rolls back otherwise. [y/N] " answer || answer=""
   if [ "$answer" != y ]; then
