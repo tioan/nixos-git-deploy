@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.3 – 2026-12-12
+
+The fix of v0.4.2 on the v0.3 line: a deploy inside the nightly upgrade window no longer starts the upgrade in the middle of its own switch ([tioan/nixlab#1215](https://github.com/tioan/nixlab/issues/1215)).
+
+- `nixos-upgrade.timer` uses a fixed random delay (`system.autoUpgrade.fixedRandomDelay = true`, derived from the machine ID). systemd drew a new delay whenever it armed the timer again, during a switch too; based on yesterday's run, "today's slot + the new delay" could already lie in the past, and the timer fired at once. Each host now runs at the same minute every night, between `dates` and 45 minutes after it.
+- `nixos-upgrade` waits, before the hold check, while `nixos-rebuild-switch-to-configuration.service` runs (new option `switchWaitSec`, default 30 minutes, then the run is skipped). Its own switch failed on that transient unit before, and the running switch reported the failed upgrade as status 4.
+- New VM test `upgrade-window`.
+
 ## v0.3.2 – 2026-12-12
 
 Test only (the same as v0.4.2 on main).
