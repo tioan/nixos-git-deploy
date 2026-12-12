@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.3 – 2026-12-12
+
+Test only (the same as v0.3.2 on the v0.3 line).
+
+- Test `try-confirm`: wider confirmation windows. On a loaded build host the 1 min timer fired before the test confirmed, and the reboot took the VM away under the test driver.
+
 ## v0.4.2 – 2026-12-12
 
 A deploy inside the nightly upgrade window no longer starts the upgrade in the middle of its own switch ([tioan/nixlab#1215](https://github.com/tioan/nixlab/issues/1215)).
