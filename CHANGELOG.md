@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.8 – 2026-12-15
 
 While a `try-confirm` is unconfirmed, nothing switches the host.
 
