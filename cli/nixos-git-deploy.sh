@@ -3,12 +3,15 @@
 # try-confirm also uses the watchdog of modules/try-confirm-watchdog.nix where
 # the running generation has it.
 #
-# Prepended by package.nix: try_confirm_arm and try_confirm_keep, the store
-# paths of the two scripts fed to the host.
+# Prepended by package.nix: try_confirm_arm, try_confirm_keep and
+# confirm_guard, the store paths of the scripts fed to the host.
 
 usage() {
   cat <<'EOF'
 usage: nixos-git-deploy <command> [arguments]
+
+try, try-confirm, switch and hold-check refuse while an earlier try-confirm
+on <target> is unconfirmed or being rolled back.
 
   try <flake>#<attr> <target> [options]
       Build and switch the current branch on <target>, then hold the host
@@ -66,14 +69,29 @@ preflight() {
   echo "$branch"
 }
 
+# Refuses while a try-confirm on addr is unconfirmed (confirm-guard.sh): the
+# guard names when the rollback fires. A host it cannot ask is an error.
+confirm_check() {
+  local addr=$1 rc=0
+  # shellcheck disable=SC2154 # set by package.nix
+  ssh_t "$addr" bash -s <"$confirm_guard" || rc=$?
+  case $rc in
+    0) ;;
+    1) die "refusing to touch $addr" ;;
+    *) die "cannot ask $addr for an armed rollback (exit $rc)" ;;
+  esac
+}
+
 # Exit 1 (with the reason) when a hold on addr blocks deploying this
 # checkout's HEAD. Prints `lift` when there is a hold that HEAD makes
 # obsolete: its commit is in HEAD's history, or it belongs to `branch`
 # (the one try is deploying again). A host it cannot ask is an error, not
 # "no hold"; only a host without nixos-hold at all (exit 127: a fresh host
-# at its first deploy) counts as unheld.
+# at its first deploy) counts as unheld. An unconfirmed try-confirm blocks
+# like a hold: it has not written one yet.
 hold_check() {
   local addr=$1 branch=${2:-} rc=0 out held commit
+  confirm_check "$addr"
   out=$(ssh "$addr" nixos-hold get) || rc=$?
   case $rc in
     0) ;;
@@ -160,9 +178,6 @@ try_confirm() {
   branch=$(preflight "$base")
   via=${via:-$addr}
   hold_check "$via" "$branch" >/dev/null
-  if ssh_t "$via" systemctl is-active --quiet nixos-confirm-rollback.timer; then
-    die "$via still waits for the confirmation of an earlier try-confirm - answer that one first"
-  fi
 
   new=$(nixos-rebuild build --flake "$flake" ${build_host:+--build-host "$build_host"} --target-host "$via" --use-substitutes)
   case "$new" in /nix/store/*-nixos-system-*) ;; *) die "no system path from the build: $new" ;; esac
@@ -283,6 +298,7 @@ case "$cmd" in
     ;;
   switch)
     nargs 2 "<flake>#<attr> <target>"
+    confirm_check "${args[1]}"
     switch "${args[0]}" "${args[1]}" "$build_host"
     ;;
   hold-check)

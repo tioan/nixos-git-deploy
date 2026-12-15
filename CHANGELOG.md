@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+While a `try-confirm` is unconfirmed, nothing switches the host.
+
+- `nixos-git-deploy switch`, `try` and `hold-check` refuse while `nixos-confirm-rollback.timer` is active on the target, naming when it fires, or while the rollback itself runs. Before, only `try-confirm` checked: a plain deploy replaced the generation under test, and the armed rollback fired all the same.
+- The nightly `nixos-upgrade` skips its run then (skipped, not failed).
+- Not covered: a try armed while a deploy or upgrade is already running, and `nixos-rebuild` by hand.
+
 ## v0.4.7 – 2026-12-12
 
 Test only (the same as v0.3.7 on the v0.3 line; [tioan/nixlab#1215](https://github.com/tioan/nixlab/issues/1215)).
