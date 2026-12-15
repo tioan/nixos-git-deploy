@@ -143,7 +143,7 @@ After the branch is merged and the host has pulled it, its next upgrade lifts th
 
 The timer spreads the runs over 45 minutes after `dates` with a delay that is fixed per host (`FixedRandomDelay`, from the machine ID): a delay drawn anew would be drawn again whenever systemd arms the timer again, during every switch too, and inside the window "today's slot + a new delay" can already lie in the past – a deploy at 04:09 would start the upgrade at once, in the middle of its own switch. A run that starts while a switch is running (a deploy, another `nixos-rebuild switch`) waits for it first, before the hold check, so the two switches never collide on nixos-rebuild's transient unit.
 
-Also: a failed run puts `flake.lock` back, and so does the start of the next run; with `services.gitDeploy.hold` enabled a held host skips the run (the unit ends as skipped, not failed). The time of the last successful run is written as `<prefix>nixos_upgrade_last_success_timestamp_seconds` to the textfile collector's directory, `<prefix>` being `services.textfileMetrics.metricPrefix`. An alert on it catches upgrades that have stopped for any reason, a refused tip included:
+Also: a failed run puts `flake.lock` back, and so does the start of the next run; with `services.gitDeploy.hold` enabled a held host skips the run (the unit ends as skipped, not failed), and so does a host with an unconfirmed `try-confirm`. The time of the last successful run is written as `<prefix>nixos_upgrade_last_success_timestamp_seconds` to the textfile collector's directory, `<prefix>` being `services.textfileMetrics.metricPrefix`. An alert on it catches upgrades that have stopped for any reason, a refused tip included:
 
 ```yaml
 - alert: NixosUpgradeStale
@@ -210,7 +210,7 @@ A run pulls (verified), updates, builds every host, runs the gate and the upload
 
 ## How `try-confirm` works
 
-1. Checks: on a topic branch, clean tree, based on `--base` (default `origin/main`); no other branch holds the host; no earlier try waits for its answer.
+1. Checks: on a topic branch, clean tree, based on `--base` (default `origin/main`); no other branch holds the host; no earlier try waits for its answer. That last check ([cli/confirm-guard.sh](cli/confirm-guard.sh)) is also made by `try`, `switch`, `hold-check` and the nightly upgrade: while `nixos-confirm-rollback.timer` is active or the rollback runs, they refuse (the upgrade skips its run) and name when it fires. It does not catch a try armed while a deploy is already running, nor `nixos-rebuild` by hand.
 2. Builds the system (`nixos-rebuild build`, optionally on `--build-host`).
 3. On the host ([cli/try-confirm-arm.sh](cli/try-confirm-arm.sh)): arms `nixos-confirm-rollback.timer` and checks that it is active; in reboot mode first checks that the boot loader's default entry is the running generation (systemd-boot/lanzaboote via `bootctl`, or GRUB). Starts the old generation's watchdog where it has one. Then activates the new system with `switch-to-configuration test` in a unit of its own, holding a root login session so root's user manager survives the closing SSH session.
 4. Waits until the activation has finished and the host answers under its own name, then logs in once more over a connection of its own (`ControlPath=none`): the wait may have reused an SSH master opened before the change, which only shows that the old session survived. If that login fails, it offers to try again while the timer leaves time. Then asks `Keep it? [y/N]` – only on a terminal; piped input is refused.

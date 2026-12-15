@@ -1,5 +1,5 @@
 # nixos-git-deploy, the workstation side of holds and tries
-# (nixos-git-deploy.sh), with the two scripts it feeds to the host.
+# (nixos-git-deploy.sh), with the scripts it feeds to the host.
 {
   lib,
   writeShellApplication,
@@ -20,6 +20,7 @@ writeShellApplication {
   text = ''
     try_confirm_arm=${./try-confirm-arm.sh}
     try_confirm_keep=${./try-confirm-keep.sh}
+    confirm_guard=${./confirm-guard.sh}
   ''
   + builtins.readFile ./nixos-git-deploy.sh;
   meta = {

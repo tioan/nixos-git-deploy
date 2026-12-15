@@ -9,6 +9,8 @@
 #   - a failed rebuild puts flake.lock back (ExecStopPost);
 #   - a hold skips the run (not failed), a merged hold is lifted and the run
 #     goes ahead; the hold metric follows the hold;
+#   - an armed try-confirm rollback, or one running, skips the run (not
+#     failed);
 #   - promtool check metrics accepts the success and the hold metric.
 { pkgs, textfileMetrics }:
 let
@@ -171,6 +173,34 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -e /etc/nixos-hold")
         machine.fail("systemctl is-failed --quiet nixos-upgrade.service")
         machine.succeed("journalctl -u nixos-upgrade.service | grep -q 'not in ${flakeDir}.s HEAD - skipping'")
+
+    with subtest("an armed or running try-confirm rollback skips the run"):
+        machine.succeed("nixos-hold clear", "rm -f /run/rebuilt")
+        # The units of cli/try-confirm-arm.sh, with a command that stays.
+        arm = ("systemd-run --quiet --unit=nixos-confirm-rollback --collect --on-active={}"
+               " --timer-property=RemainAfterElapse=no /run/current-system/sw/bin/sleep infinity")
+        # Armed; fired, the timer still active next to the rollback; and as
+        # the answer "n" or the watchdog leave it, the rollback alone.
+        for after, unit, stop_timer, said in (
+            ("1h", "timer", False, "its rollback is armed"),
+            ("1s", "service", False, "is being rolled back right now"),
+            ("1s", "service", True, "is being rolled back right now"),
+        ):
+            # Only this round's journal: the message of the last one is the same.
+            cursor = machine.succeed("journalctl -n 0 --show-cursor").split("cursor: ")[1].strip()
+            machine.succeed(arm.format(after))
+            machine.wait_until_succeeds(f"systemctl is-active --quiet nixos-confirm-rollback.{unit}")
+            if stop_timer:
+                machine.succeed("systemctl stop nixos-confirm-rollback.timer")
+                machine.fail("systemctl is-active --quiet nixos-confirm-rollback.timer")
+            machine.succeed("systemctl start nixos-upgrade.service")
+            assert head() == signed, f"pulled: {after} {stop_timer}"
+            assert rebuilt() == "", f"rebuilt: {after} {stop_timer}"
+            machine.fail("systemctl is-failed --quiet nixos-upgrade.service")
+            machine.succeed(f"journalctl -u nixos-upgrade.service --after-cursor='{cursor}' | grep -q '{said}'")
+            machine.execute("systemctl stop nixos-confirm-rollback.timer nixos-confirm-rollback.service")
+            machine.wait_until_fails("systemctl is-active --quiet nixos-confirm-rollback.service")
+        machine.succeed("nixos-hold set topic 0123456789abcdef0123456789abcdef01234567 alice@workstation")
 
     with subtest("a merged hold is lifted and the run goes ahead"):
         machine.succeed(f"nixos-hold set topic {signed} alice@workstation")

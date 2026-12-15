@@ -8,7 +8,8 @@
 # confirmed, the new one stays and is what boots next. And the watchdog
 # (modules/try-confirm-watchdog.nix): an open try cut off from its
 # targets takes the way back before the timer; a confirmed one and a brief
-# outage are left alone. Throwaway VMs, no
+# outage are left alone. And the CLI: while a rollback is armed, switch and
+# hold-check refuse and name when it fires. Throwaway VMs, no
 # secrets; part of `nix flake check` on x86_64-linux.
 { pkgs }:
 let
@@ -36,6 +37,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { lib, pkgs, ... }: {
     # The CLI arms over SSH as root; so does the user-manager case below.
     services.openssh.enable = true;
+    environment.systemPackages = [ (pkgs.callPackage ../cli/package.nix { }) ];
     # Root's user manager takes a while to stop, so that its teardown after
     # the arming session closes overlaps the activation every time instead
     # of by chance (a 17 s activation was enough to hit it).
@@ -218,6 +220,22 @@ pkgs.testers.runNixOSTest {
         activated()
         machine.succeed("systemctl is-active --quiet nixos-confirm-rollback.timer")
         rolled_back()
+
+    with subtest("the CLI refuses while a rollback is armed"):
+        no_user_manager()
+        machine.succeed("printf 'Host localhost\\n StrictHostKeyChecking no\\n UserKnownHostsFile /dev/null\\n' > /root/.ssh/config")
+        # Passes, without a hold and without nixos-hold on the host.
+        machine.succeed("nixos-git-deploy hold-check root@localhost")
+        machine.succeed("systemd-run --quiet --unit=nixos-confirm-rollback --collect --on-active=1h"
+                        " --timer-property=RemainAfterElapse=no /run/current-system/sw/bin/true")
+        # switch refuses before anything is built: there is no flake here.
+        for cmd in ("hold-check root@localhost", "switch .#machine root@localhost"):
+            out = machine.fail(f"nixos-git-deploy {cmd} 2>&1")
+            assert "its rollback is armed" in out, out
+            assert "nixos-confirm-rollback.timer" in out and "NEXT" in out, out
+            assert "refusing to touch root@localhost" in out, out
+        machine.succeed("systemctl stop nixos-confirm-rollback.timer")
+        machine.succeed("nixos-git-deploy hold-check root@localhost")
 
     with subtest("keep refuses without an armed timer"):
         no_user_manager()

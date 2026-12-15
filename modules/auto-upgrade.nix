@@ -4,7 +4,8 @@
 # commit (pkgs/auto-upgrade-git-pull.nix). It never commits or pushes: a
 # flake.lock changed by `updateInputs` is built and switched, then reset at
 # the next start. With services.gitDeploy.hold enabled, a held host skips
-# the run (modules/hold.nix).
+# the run (modules/hold.nix), and so does a host with an unconfirmed
+# try-confirm.
 {
   config,
   lib,
@@ -41,6 +42,13 @@ let
       fi
       ${pkgs.coreutils}/bin/sleep 5
     done
+  '';
+
+  # Skips the run while a try-confirm is unconfirmed, see the note at the
+  # unit below.
+  confirmGuard = pkgs.writeShellScript "auto-upgrade-confirm-guard" ''
+    PATH=${config.systemd.package}/bin:$PATH
+    ${builtins.readFile ../cli/confirm-guard.sh}
   '';
 
   # Runs as ExecStopPost, see the note at the unit below.
@@ -336,8 +344,13 @@ in
       # loaded"), and the switch that runs reports the failed upgrade as its
       # own failure (status 4). First, so that a hold set by that switch's
       # deploy (`try`) is seen by the check after it.
+      #
+      # An unconfirmed try-confirm has no hold yet: without the guard the run
+      # would switch the generation under test away while its rollback stays
+      # armed (cli/confirm-guard.sh).
       serviceConfig.ExecCondition = [
         "${waitForSwitch}"
+        "${confirmGuard}"
       ]
       ++ lib.optional hold.enable (
         pkgs.writeShellScript "auto-upgrade-git-hold" "/run/current-system/sw/bin/nixos-hold merged ${toString cfg.flakeDir}"
