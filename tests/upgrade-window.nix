@@ -97,7 +97,8 @@ pkgs.testers.runNixOSTest {
         when = m.succeed(f"date -u -d @{slot} '+%Y-%m-%d %H:%M:%S UTC'").strip()
         m.succeed(
             "systemctl stop nixos-upgrade.timer",
-            "systemctl reset-failed nixos-upgrade.service",
+            # The timer too: arming again and again hits its start limit.
+            "systemctl reset-failed nixos-upgrade.service nixos-upgrade.timer",
             "rm -f /run/upgrade-runs",
             f"mkdir -p {dropin} /var/lib/systemd/timers",
             f"printf '[Timer]\\nOnCalendar=\\nOnCalendar={when}\\nRandomizedDelaySec={spread}\\n' > {dropin}/window.conf",
@@ -129,22 +130,32 @@ pkgs.testers.runNixOSTest {
         m.wait_until_succeeds("awk '$1 < 150 { exit 1 }' /proc/uptime", timeout=300)
 
     with subtest("before: a switch inside the window starts the upgrade and fails"):
-        # Slot 90 s ago, spread 3 min: half of all new delays lie in the past.
-        # Arming may already fire it; that is no switch, so arm again.
-        for _ in range(10):
-            arm(before, now(before) - 90, "3min")
-            elapse = next_elapse(before)
-            if elapse is not None and elapse > now(before) + 5 and runs(before) == 0:
-                break
+        # A timer that elapses on its own just before the switch fails the
+        # upgrade before switch-to-configuration resets failed units (the
+        # switch ends with 0) or takes the unit name first (1). That is not
+        # the case under test, try again.
+        for attempt in range(5):
+            # Slot 90 s ago, spread 3 min: half of all new delays lie in the past.
+            # Arming may already fire it; that is no switch, so arm again.
+            for _ in range(10):
+                arm(before, now(before) - 90, "3min")
+                elapse = next_elapse(before)
+                if elapse is not None and elapse > now(before) + 5 and runs(before) == 0:
+                    break
+                settled(before)
+            else:
+                raise AssertionError("could not arm the timer without it firing")
+            for _ in range(10):
+                status = switch(before)
+                if runs(before) > 0:
+                    break
+                assert status == 0, f"switch failed ({status}) without the upgrade"
+            assert runs(before) > 0, "ten switches inside the window never fired the timer"
+            assert status in (0, 1, 4), f"the switch ended with {status}"
             settled(before)
-        else:
-            raise AssertionError("could not arm the timer without it firing")
-        for _ in range(10):
-            status = switch(before)
-            if runs(before) > 0:
+            if status == 4:
                 break
-            assert status == 0, f"switch failed ({status}) without the upgrade"
-        assert runs(before) > 0, "ten switches inside the window never fired the timer"
+            print(f"attempt {attempt}: status {status}, again")
         assert status == 4, f"the colliding switch ended with {status}, not 4"
         before.succeed("systemctl is-failed --quiet nixos-upgrade.service")
         before.succeed("journalctl -u nixos-upgrade.service | grep -q 'already loaded'")
