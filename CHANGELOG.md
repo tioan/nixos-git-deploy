@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.9 – 2026-12-17
+
+Test only.
+
+- Test `upgrade-window`: retry when the timer elapses on its own just before the test's switch, and reset the timer's failed state so that arming it again does not hit its start limit. Both made the check flaky.
+
 ## v0.4.8 – 2026-12-15
 
 While a `try-confirm` is unconfirmed, nothing switches the host.
