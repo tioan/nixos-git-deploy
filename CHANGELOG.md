@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 – 2026-12-20
 
 A lock-only signer may only move the inputs named for it.
 
