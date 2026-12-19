@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+A lock-only signer may only move the inputs named for it.
+
+- **Breaking:** `verifySignatures.lockOnlySigners` needs the new `verifySignatures.lockOnlyInputs` (also `lockOnlyInputs` of `lib.mkAutoUpgradeGitPull`); without it the evaluation fails. List every input the build host updates, those of its optional groups included, on the build host and on each host that pulls.
+- A lock-only commit is now compared with its parent's `flake.lock`. In the nodes of the listed inputs only `rev`, `narHash`, `lastModified` and `revCount` may change; other nodes, the set of nodes and the edges between them must stay. The refusal names the node and the field. Before, any change within `flake.lock` passed, a repointed input included.
+- Not covered: which revision is pinned. Any commit the listed repository can serve passes.
+
 ## v0.4.9 – 2026-12-17
 
 Test only.

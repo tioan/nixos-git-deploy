@@ -137,7 +137,22 @@ in
         description = ''
           Signer name to SSH public key, for a machine that commits the
           updated flake.lock. Accepted only for a single-parent commit that
-          changes flake.lock and nothing else, on top of an accepted commit.
+          changes flake.lock and nothing else, on top of an accepted commit,
+          and within flake.lock only moves the pins of `lockOnlyInputs`.
+        '';
+      };
+
+      lockOnlyInputs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "nixpkgs" ];
+        description = ''
+          The flake's own inputs a `lockOnlySigners` commit may move; needed
+          with any such signer. In their nodes of flake.lock only `rev`,
+          `narHash`, `lastModified` and `revCount` may change; where an input
+          points, the other nodes and the edges between nodes must stay.
+          The build host's `services.gitDeploy.prebuild` needs every input it
+          updates here, and so does each host that pulls its lock.
         '';
       };
 
@@ -145,7 +160,7 @@ in
         type = lib.types.package;
         readOnly = true;
         default = pkgs.callPackage ../pkgs/auto-upgrade-git-pull.nix { } {
-          inherit (cfg.verifySignatures) trustedSigners lockOnlySigners;
+          inherit (cfg.verifySignatures) trustedSigners lockOnlySigners lockOnlyInputs;
         };
         defaultText = lib.literalMD "`auto-upgrade-git-pull` for the signers above";
         description = ''

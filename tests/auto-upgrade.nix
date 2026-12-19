@@ -46,6 +46,7 @@ pkgs.testers.runNixOSTest {
           enable = true;
           trustedSigners.alice = keys.snakeOilEd25519PublicKey;
           lockOnlySigners.builder = keys.snakeOilPublicKey;
+          lockOnlyInputs = [ "nixpkgs" ];
         };
       };
 
@@ -81,6 +82,10 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import itertools
+    import json
+    import shlex
+
     flake = "${flakeDir}"
     textfiles = "${textfiles}"
 
@@ -96,9 +101,26 @@ pkgs.testers.runNixOSTest {
         "git clone -q /srv/origin.git /root/work",
     )
 
-    def commit(key, *files):
+    pins = itertools.count(1)
+
+    def write_lock(owner="NixOS"):
+        """A flake.lock with a new pin for nixpkgs, as a nightly update writes it."""
+        n = next(pins)
+        source = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
+        locked = {**source, "owner": owner, "rev": f"{n:040x}", "lastModified": n}
+        lock = {
+            "nodes": {
+                "nixpkgs": {"locked": locked, "original": source},
+                "root": {"inputs": {"nixpkgs": "nixpkgs"}},
+            },
+            "root": "root",
+            "version": 7,
+        }
+        return f"echo {shlex.quote(json.dumps(lock))} > /root/work/flake.lock"
+
+    def commit(key, *files, owner="NixOS"):
         """Change the files, commit (signed with key, or unsigned), push."""
-        cmds = [f"echo $RANDOM >> /root/work/{f}" for f in files]
+        cmds = [write_lock(owner) if f == "flake.lock" else f"echo $RANDOM >> /root/work/{f}" for f in files]
         sign = "" if key is None else f"-c user.signingkey=/root/{key} "
         cmds.append(f"git -C /root/work add {' '.join(files)}")
         cmds.append(f"git -C /root/work {sign}commit -q {'-S ' if key else '''}-m change")
@@ -152,6 +174,13 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start nixos-upgrade.service")
         assert head() == signed
         machine.succeed(f"git -C {flake} diff --quiet")
+
+    with subtest("a lock-only commit repointing an input is refused"):
+        commit("builder", "flake.lock", owner="someone")
+        machine.fail("systemctl start nixos-upgrade.service")
+        assert head() == signed
+        machine.succeed("journalctl -u nixos-upgrade.service | grep -q 'node nixpkgs: locked.owner changed'")
+        machine.succeed(f"git -C /root/work reset -q --hard {signed}", "git -C /root/work push -q -f origin HEAD:main")
 
     with subtest("a failed rebuild puts flake.lock back"):
         machine.succeed("touch /run/fail-rebuild")

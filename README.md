@@ -2,7 +2,7 @@
 
 Pull-based deploys for NixOS hosts that keep their configuration as a git checkout of a flake, with three safety nets:
 
-- **Signature-checked nightly upgrades.** Each host fast-forwards its checkout and runs `nixos-rebuild switch` at night, but only to a commit that is SSH-signed by a key you trust. A second, weaker class of signer – a build host that updates `flake.lock` – is accepted only for commits that change `flake.lock` and nothing else, on top of a trusted commit. An unsigned tip, an unknown key or a lock-only signer that touches anything else fails the run before anything is built, and the host stays where it is.
+- **Signature-checked nightly upgrades.** Each host fast-forwards its checkout and runs `nixos-rebuild switch` at night, but only to a commit that is SSH-signed by a key you trust. A second, weaker class of signer – a build host that updates `flake.lock` – is accepted only for commits that change `flake.lock` and nothing else and in it move only the inputs you list, on top of a trusted commit. An unsigned tip, an unknown key or a lock-only signer that touches anything else fails the run before anything is built, and the host stays where it is.
 - **Deploy holds.** `nixos-git-deploy try` switches a host to a topic branch and holds it there: the nightly upgrade skips the host until the branch is merged, then lifts the hold by itself.
 - **Tries with a dead-man switch.** `nixos-git-deploy try-confirm` arms a rollback timer on the host *before* it activates anything, activates the branch with `switch-to-configuration test` in a detached unit, and keeps it only when you confirm from your workstation that the host is still reachable. No answer, no connection, or `n`, and the host switches – or reboots – back to the generation it ran before. A watchdog takes the same way back early when the host loses its network.
 
@@ -68,6 +68,7 @@ On the host, `/etc/nixos` is a clone of the repository with `main` as its upstre
       trustedSigners.alice = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... alice@laptop";
       # Optional: a build host that commits the updated flake.lock.
       lockOnlySigners.builder = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... builder";
+      lockOnlyInputs = [ "nixpkgs" ]; # the only inputs its commits may move
     };
     rebootWindow = {
       lower = "04:00";
@@ -132,6 +133,7 @@ After the branch is merged and the host has pulled it, its next upgrade lifts th
 | `verifySignatures.enable` | `false` | Pull only to commits signed per the rules above. Needs `pull`. |
 | `verifySignatures.trustedSigners` | `{ }` | Name → SSH public key; a commit signed by one is accepted with its history. |
 | `verifySignatures.lockOnlySigners` | `{ }` | Name → SSH public key; accepted only for single-parent commits that change `flake.lock` alone. |
+| `verifySignatures.lockOnlyInputs` | `[ ]` | The flake's inputs such a commit may move, e.g. `[ "nixpkgs" ]`; needed with any lock-only signer. |
 | `verifySignatures.package` | (read-only) | The verifying pull for these signers (`auto-upgrade-git-pull <dir>` or `--verify <rev>`), for other units that pull the same checkout. |
 | `dates` | `"04:00"` | When to run (systemd calendar). |
 | `allowReboot` | `true` | Reboot after a kernel or initrd change. |
@@ -224,7 +226,7 @@ The CLI sets `NIXOS_REBUILD_SSH_DEFAULT_OPTS` to empty unless you set it yoursel
 
 ## Tests
 
-`nix flake check` runs, on every system, the signature rules against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also four NixOS VM tests:
+`nix flake check` runs, on every system, the signature rules and what a lock-only commit may change in `flake.lock` (a fixture lock pair and refused variants of it) against a throwaway repository with keys generated at build time (`auto-upgrade-git-pull`), `nixos-hold` against a hold file (`nixos-hold`) and the CLI's build with shellcheck; on x86_64-linux also four NixOS VM tests:
 
 - `auto-upgrade`: a local origin signed with nixpkgs' snakeoil keys; unsigned and unknown tips are refused before the rebuild, signed and lock-only commits are pulled, a leftover or broken `flake.lock` is put back, a hold skips the run, a merged hold is lifted.
 - `prebuild`: a moved input is built, checked, uploaded and pushed as a lock-only commit the verified pull accepts, with metrics and the after-push checks; a night with nothing new pushes nothing and drops the link of a host no longer built; a host that does not build, a failing check or a failing upload holds the lock back; an upstream that moved during the run is rebased onto when signed and refused when not; a lock commit that could not be pushed (upstream refused, origin unreachable) is reset, so this host's own pull and the next run go through once upstream moved on; an optional input group goes into the lock when its build passes, and when it fails only the group is reset while the rest is pushed.
