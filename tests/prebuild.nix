@@ -143,6 +143,10 @@ pkgs.testers.runNixOSTest {
           enable = true;
           trustedSigners.alice = keys.snakeOilEd25519PublicKey;
           lockOnlySigners.builder = keys.snakeOilPublicKey;
+          lockOnlyInputs = [
+            "dep"
+            "extra"
+          ];
         };
       };
       systemd.timers.nixos-upgrade.wantedBy = lib.mkForce [ ];

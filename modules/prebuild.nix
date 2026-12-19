@@ -105,6 +105,10 @@ let
   # and checked, each group's inputs are updated and its builds run; a group
   # that fails is taken back out of the lock, the rest goes ahead.
   groupNames = lib.attrNames cfg.optionalGroups;
+  # Inputs the run moves that no pull would accept in its lock commit.
+  unlisted = lib.subtractLists upgrade.verifySignatures.lockOnlyInputs (
+    lib.unique (cfg.updateInputs ++ lib.concatMap (g: g.inputs) (lib.attrValues cfg.optionalGroups))
+  );
 
   # group-metrics <group> <ok>: whether the group's update made it into the
   # last run's lock, and since when it last did - carried over from the
@@ -641,6 +645,10 @@ in
       {
         assertion = upgrade.verifySignatures.enable;
         message = "services.gitDeploy.prebuild needs services.gitDeploy.autoUpgrade.verifySignatures: it pulls and rebases only onto verified commits.";
+      }
+      {
+        assertion = upgrade.verifySignatures.lockOnlySigners == { } || unlisted == [ ];
+        message = "services.gitDeploy.prebuild updates inputs that the hosts would refuse in a lock-only commit: add ${lib.concatStringsSep ", " unlisted} to services.gitDeploy.autoUpgrade.verifySignatures.lockOnlyInputs.";
       }
     ];
 
