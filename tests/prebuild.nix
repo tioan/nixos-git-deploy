@@ -5,7 +5,8 @@
 # one input in a local repo that the run updates. Checks that
 #   - a moved input is built for every host, checked, uploaded and pushed as
 #     a signed lock-only commit that the hosts' verified pull accepts; the
-#     checks named by vmTestsAttr run after the push; metrics are written;
+#     checks named by vmTestsAttr run after the push; a check that needs the
+#     .drv file of another derivation evaluates; metrics are written;
 #   - a night with nothing new pushes nothing and still succeeds, and drops
 #     the link of a host no longer built;
 #   - a host that fails to build or to evaluate (named, though all hosts
@@ -64,8 +65,11 @@ let
             gate = sh "gate" (run "gate");
             other = sh "other" (run "other");
             slow = sh "slow" (run "slow");
+            # Needs the closure of inner's .drv file to evaluate, a new one
+            # with every moved dep.
+            deep = sh "deep" "echo ''${(sh "inner" (run "inner")).drvPath} > $out";
           };
-          lib.vmTestsAfterPush = [ "slow" ];
+          lib.vmTestsAfterPush = [ "slow" "deep" ];
           # The optional group's build.
           packages."${system}".extra = sh "extra" (
             if builtins.pathExists ./broken-extra then "exit 1" else "echo ''${extra.rev} > $out"
