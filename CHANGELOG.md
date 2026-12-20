@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1 – 2026-12-20
+
+The prebuild no longer holds the lock back on a check that needs its own store paths to evaluate.
+
+- The prebuild instantiates all checks before `nix flake check --no-build`, which writes nothing to the store. A check that needs the closure of a `.drv` file or a copied source failed there on every lock whose paths were new.
+- Test `auto-upgrade`: stop the rollback's timer and service one by one. With systemd 262 a timer already gone kept the service running, and the test timed out.
+
 ## v0.5.0 – 2026-12-20
 
 A lock-only signer may only move the inputs named for it.
