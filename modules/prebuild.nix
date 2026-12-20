@@ -310,17 +310,32 @@ let
       # after the push (vmTestsAttr): a failure means the new lock breaks
       # something, and it holds the lock back like a host build. First every
       # output evaluated (`nix flake check` without building; a failure
-      # there counts as the one check "flake-outputs"), then the checks
-      # from one evaluation, built in one go (at most flakeCheck.maxJobs at
-      # once); a check that failed there is built once more, alone - which
-      # gives a VM test that failed on timing under load a second run.
+      # there counts as the one check "flake-outputs"), then the checks,
+      # built in one go (at most flakeCheck.maxJobs at once); a check that
+      # failed there is built once more, alone - which gives a VM test that
+      # failed on timing under load a second run.
+      #
+      # All checks are instantiated before that, the ones after the push
+      # included: `nix flake check --no-build` writes nothing to the store,
+      # so a check that needs a path of its own evaluation there (a .drv
+      # file's closure, a copied source) fails with "path ... is not valid"
+      # on every lock whose paths are new.
       checkStarted=$(date +%s)
       checkFailed=""
+      allChecks=$(nix eval --json .#checks.${system} --apply builtins.attrNames | jq -r '.[]')
+      : >"$drvTmp/all-checks"
+      if [ -n "$allChecks" ]; then
+        evalDrvs checks.${system} drvPath "$drvTmp/all-checks" $allChecks
+      fi
       nix flake check --no-build || checkFailed=" flake-outputs"
       gate=$(nix eval --json .#checks.${system} --apply builtins.attrNames \
         | jq -r --argjson vm ${vmTestsJson "."} '.[] | select(. as $n | $vm | index($n) | not)')
       if [ -n "$gate" ]; then
-        evalDrvs checks.${system} drvPath "$drvTmp/checks" $gate
+        for c in $gate; do
+          if d=$(drvOf "$c" "$drvTmp/all-checks"); then
+            echo "$c $d"
+          fi
+        done >"$drvTmp/checks"
         buildDrvs "$drvTmp/checks" ${maxJobsFlag}
         for c in $gate; do
           if ! d=$(drvOf "$c" "$drvTmp/checks"); then

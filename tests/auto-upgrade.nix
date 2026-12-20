@@ -227,7 +227,11 @@ pkgs.testers.runNixOSTest {
             assert rebuilt() == "", f"rebuilt: {after} {stop_timer}"
             machine.fail("systemctl is-failed --quiet nixos-upgrade.service")
             machine.succeed(f"journalctl -u nixos-upgrade.service --after-cursor='{cursor}' | grep -q '{said}'")
-            machine.execute("systemctl stop nixos-confirm-rollback.timer nixos-confirm-rollback.service")
+            # One call per unit: since systemd 262, systemctl queues several
+            # units as one transaction, and a timer that is already gone
+            # would leave the service running.
+            machine.execute("systemctl stop nixos-confirm-rollback.timer")
+            machine.execute("systemctl stop nixos-confirm-rollback.service")
             machine.wait_until_fails("systemctl is-active --quiet nixos-confirm-rollback.service")
         machine.succeed("nixos-hold set topic 0123456789abcdef0123456789abcdef01234567 alice@workstation")
 
