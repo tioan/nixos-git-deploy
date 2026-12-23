@@ -175,9 +175,14 @@ let
         fi
       '') g.build}
       if [ "$ok" = 1 ]; then
+        # Linked anew, not moved: Nix registers a GC root by the path of its
+        # link, so a moved link protects nothing. The old links go only now,
+        # and the ones in $groupTmp hold the outputs until the new ones do.
         rm -rf ${stateDir}/groups/${name}
-        mkdir -p ${stateDir}/groups
-        mv "$groupTmp/links" ${stateDir}/groups/${name}
+        mkdir -p ${stateDir}/groups/${name}
+        for l in "$groupTmp"/links/*; do
+          nix build --out-link "${stateDir}/groups/${name}/''${l##*/}" "$(readlink "$l")"
+        done
       else
         echo "git-deploy-prebuild: optional group ${name} failed - its inputs stay as they were, the rest goes ahead" >&2
         cp "$groupTmp/lock" flake.lock
@@ -373,12 +378,20 @@ let
 
       # Before the push: a host that pulls the new lock finds the cache
       # already filled. The optional groups' outputs too, from tonight or,
-      # for a group that failed, from the last night it built.
-      ${cfg.uploadCommand} ${stateDir}/systems/*${
-        lib.optionalString (
-          groupNames != [ ]
-        ) " $(find ${stateDir}/groups -mindepth 2 -maxdepth 2 2>/dev/null)"
-      }
+      # for a group that failed, from the last night it built. An output gone
+      # from the store is left out: one dead link would fail the upload, and
+      # an optional group must not hold the rest back.
+      groupLinks=()
+      for l in ${stateDir}/groups/*/*; do
+        [ -L "$l" ] || continue
+        if [ -e "$l" ]; then
+          groupLinks+=("$l")
+        else
+          echo "git-deploy-prebuild: $l is gone from the store - not uploaded" >&2
+          rm -f "$l"
+        fi
+      done
+      ${cfg.uploadCommand} ${stateDir}/systems/* "''${groupLinks[@]}"
     ''}
 
     # A pull or reset in ${flakeDir} during the run would otherwise end it

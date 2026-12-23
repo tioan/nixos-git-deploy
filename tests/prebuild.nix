@@ -193,6 +193,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     flake = "${flakeDir}"
     textfiles = "${textfiles}"
+    group_link = "/var/lib/git-deploy-prebuild/groups/extra/1-1"
 
     machine.wait_for_unit("multi-user.target")
     machine.succeed(
@@ -287,6 +288,13 @@ pkgs.testers.runNixOSTest {
         assert locked(lock, "extra") == extra_rev, "the group's update is not in the lock"
         machine.succeed("grep -q /var/lib/git-deploy-prebuild/groups/extra/ /run/uploaded")
         machine.succeed(f"grep -q '^test_git_deploy_prebuild_group_success{{group=\"extra\"}} 1$' {textfiles}/git-deploy-prebuild-group-extra.prom")
+        # The kept link is a GC root itself: a garbage collection leaves the
+        # output there for the nights the group fails.
+        machine.succeed(
+            f"nix-store --query --roots $(readlink {group_link}) | grep -qF '{group_link} -> '",
+            f"! nix-store --delete $(readlink {group_link})",
+            f"test -e {group_link}",
+        )
 
     with subtest("a night with nothing new pushes nothing, a stale host link goes"):
         machine.succeed("ln -s /var/empty /var/lib/git-deploy-prebuild/systems/gone")
@@ -314,6 +322,19 @@ pkgs.testers.runNixOSTest {
             f"{textfiles}/flake-check-gate.prom {textfiles}/flake-check-vm.prom; do promtool check metrics < $f || exit 1; done")
         # Last night's outputs stay uploaded and GC roots.
         machine.succeed("grep -q /var/lib/git-deploy-prebuild/groups/extra/ /run/uploaded")
+
+    with subtest("a failing group whose last output is gone does not hold the rest back"):
+        base = origin()
+        machine.succeed(f"ln -sfn /nix/store/00000000000000000000000000000000-gone {group_link}")
+        move_dep()
+        prebuild_ok()
+        lock = lock_only_on(base)
+        machine.fail("grep -q groups/extra/ /run/uploaded")
+        machine.succeed(
+            "grep -c /var/lib/git-deploy-prebuild/systems/ /run/uploaded | grep -qx 2",
+            f"test ! -L {group_link}",
+            "journalctl -u git-deploy-prebuild.service | grep -q 'groups/extra/1-1 is gone from the store - not uploaded'",
+        )
         commit("alice", "git rm -q broken-extra")
 
     with subtest("a host that fails to build holds the lock back"):

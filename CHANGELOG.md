@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+A failing optional group no longer holds the lock back once its last outputs were garbage-collected.
+
+- The links in `groups/<name>/` are GC roots now. They were created in a temporary directory and moved, and a moved link is no GC root: the next garbage collection could delete the outputs.
+- The upload leaves out a group's output that is gone from the store, names it in the log and removes its link. Before, `uploadCommand` got the dead link, and an upload that failed on it held back the lock for every host.
+
 ## v0.5.1 – 2026-12-20
 
 The prebuild no longer holds the lock back on a check that needs its own store paths to evaluate.
