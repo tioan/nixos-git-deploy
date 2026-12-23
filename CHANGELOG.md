@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.2 – 2026-12-23
 
 A failing optional group no longer holds the lock back once its last outputs were garbage-collected.
 
