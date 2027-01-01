@@ -30,7 +30,7 @@ pkgs.runCommand "nixos-hold-tests"
 
     fail() { echo "FAIL: $*" >&2; exit 1; }
 
-    [ "$(nixos-hold status)" = "no hold" ] || fail "status without a hold"
+    [ "$(nixos-hold status)" = "no holds" ] || fail "status without a hold"
     [ -z "$(nixos-hold get)" ] || fail "get without a hold prints something"
     nixos-hold merged repo || fail "merged without a hold must exit 0"
     echo "== ok: no hold"
